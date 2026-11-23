@@ -20,7 +20,7 @@ create_database()
 initialize_database()
 
 app = Flask(__name__)
-app.secret_key = "alpha_substitution_management_system"
+app.secret_key = "[nuh-nuh]"
 
 @app.route("/home")
 def home():
