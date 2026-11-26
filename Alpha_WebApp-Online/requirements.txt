@@ -4,3 +4,4 @@ reportlab
 openpyxl
 gunicorn
 python-dotenv
+certifi
