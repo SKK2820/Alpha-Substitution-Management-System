@@ -1,123 +1,79 @@
+import os
+import re
 import time
+
+import certifi
 import mysql.connector
+from dotenv import load_dotenv
+
+# Load .env during local development. Render supplies the same values
+# through its Environment Variables dashboard, so no .env file is needed there.
+load_dotenv()
+
+
+
 MAX_SUBSTITUTIONS_PER_DAY = 4
 
 
+def _database_config(include_database=True):
+    """Build the TiDB connection settings from environment variables."""
+    required = ("TIDB_HOST", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DB_NAME")
+    missing = [name for name in required if not os.getenv(name)]
+    if missing:
+        raise RuntimeError(
+            "Missing database environment variable(s): " + ", ".join(missing)
+        )
+
+    database_name = os.environ["TIDB_DB_NAME"].strip()
+    # Database names are interpolated only in CREATE DATABASE. Restrict the
+    # value to ordinary identifier characters to prevent SQL injection.
+    if not re.fullmatch(r"[A-Za-z0-9_]+", database_name):
+        raise RuntimeError("TIDB_DB_NAME contains unsupported characters.")
+
+    config = {
+        "host": os.environ["TIDB_HOST"].strip(),
+        "port": int(os.getenv("TIDB_PORT", "4000")),
+        "user": os.environ["TIDB_USER"].strip(),
+        "password": os.environ["TIDB_PASSWORD"],
+        "autocommit": False,
+        "connection_timeout": 30,
+        # TiDB Cloud Starter public endpoints require TLS. certifi supplies
+        # a CA bundle and enables certificate + hostname verification.
+        "ssl_ca": certifi.where(),
+        "ssl_verify_cert": True,
+        "ssl_verify_identity": True,
+    }
+
+    if include_database:
+        config["database"] = database_name
+
+    return config
+
 
 def connect_db():
-    return mysql.connector.connect(
-        host="localhost",
-        user="[Secret]",
-        password="[Secret]",
-        database="alpha_substitution",
-        autocommit=False,
-        connection_timeout=30
-    )
+    return mysql.connector.connect(**_database_config())
+
 
 def create_database():
+    config = _database_config(include_database=False)
+    database_name = os.environ["TIDB_DB_NAME"].strip()
 
-    conn = mysql.connector.connect(
-        host="localhost",
-        user="[Secret]",
-        password="[Secret]"
-    )
-
+    conn = mysql.connector.connect(**config)
     c = conn.cursor()
+    try:
+        c.execute(f"CREATE DATABASE IF NOT EXISTS `{database_name}`")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        CREATE DATABASE IF NOT EXISTS alpha_substitution
-        """
-    )
 
-    conn.commit()
-    conn.close()
-
-def initialize_database(): 
-    conn = mysql.connector.connect( host="localhost", user="[Secret]", password="[Secret]", database="alpha_substitution" ) 
-    c = conn.cursor() 
-    # Teachers table 
-    c.execute( """ CREATE TABLE IF NOT EXISTS teachers ( id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, subject VARCHAR(100), contact VARCHAR(20) ) """ ) 
-    # Timetable table 
-    c.execute( """ CREATE TABLE IF NOT EXISTS timetable ( id INT AUTO_INCREMENT PRIMARY KEY, teacher_id INT, day VARCHAR(20), period1 VARCHAR(100), period2 VARCHAR(100), period3 VARCHAR(100), period4 VARCHAR(100), period5 VARCHAR(100), period6 VARCHAR(100), period7 VARCHAR(100), period8 VARCHAR(100), period9 VARCHAR(100), FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE ) """ ) 
-    # Absences table 
-    c.execute( """ CREATE TABLE IF NOT EXISTS absences ( id INT AUTO_INCREMENT PRIMARY KEY, teacher_id INT, date DATE, day VARCHAR(20), FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE ) """ ) 
-    # Substitutions table 
-    c.execute( """ CREATE TABLE IF NOT EXISTS substitutions ( id INT AUTO_INCREMENT PRIMARY KEY, absence_id INT, substitute_teacher_id INT NULL, period INT, class_name VARCHAR(100), FOREIGN KEY (absence_id) REFERENCES absences(id) ON DELETE CASCADE, FOREIGN KEY (substitute_teacher_id) REFERENCES teachers(id) ON DELETE CASCADE ) """ ) 
-    c.execute( """ CREATE TABLE IF NOT EXISTS teacher_classes ( id INT AUTO_INCREMENT PRIMARY KEY, teacher_id INT NOT NULL, class_name VARCHAR(50) NOT NULL, FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE ) """ )
-    c.execute( """ CREATE TABLE IF NOT EXISTS classes (id INT AUTO_INCREMENT PRIMARY KEY,class_name VARCHAR(50) UNIQUE NOT NULL)""");
-    #users table
-    c.execute(
-    """
-    CREATE TABLE IF NOT EXISTS users(
-
-        id INT AUTO_INCREMENT PRIMARY KEY,
-
-        username VARCHAR(100) UNIQUE,
-
-        password VARCHAR(100),
-
-        role VARCHAR(20),
-
-        teacher_id INT NULL,
-
-        FOREIGN KEY (teacher_id)
-        REFERENCES teachers(id)
-        ON DELETE CASCADE
-
-    )
-    """
-)      
-    #admin user
-    c.execute(
-    """
-    SELECT *
-
-    FROM users
-
-    WHERE username='[Secret]'
-    """
-)
-
-    admin = c.fetchone()
-
-    if admin is None:
-
-        c.execute(
-        """
-        INSERT INTO users(
-
-            username,
-            password,
-            role
-
-        )
-
-        VALUES(
-
-            %s,
-            %s,
-            %s
-
-        )
-        """,
-
-        (
-            "[Secret]",
-            "[Secret]",
-            "admin"
-        )
-    )
-    # Settings table 
-    c.execute( """ CREATE TABLE IF NOT EXISTS settings( id INT PRIMARY KEY, staff_password VARCHAR(100) ) """ ) 
-    # Insert default staff password 
-    c.execute( """ SELECT * FROM settings WHERE id=1 """ ) 
-    setting = c.fetchone() 
-    if setting is None: 
-        c.execute( """ INSERT INTO settings( id, staff_password ) VALUES( 1, %s ) """, ( "[Secret]", ) )
-    conn.commit() 
-    conn.close()
-
+def initialize_database():
+    conn = mysql.connector.connect(**_database_config())
+    c = conn.cursor()
 def load_substitution_cache(absence_date, day):
 
     conn = connect_db()
