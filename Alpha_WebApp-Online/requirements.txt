@@ -3,3 +3,4 @@ mysql-connector-python
 reportlab
 openpyxl
 gunicorn
+python-dotenv
