@@ -1,0 +1,19 @@
+
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+.secret_key
+
+# Python environments and generated files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local databases, dumps, and logs
+*.db
+*.sqlite
+*.sqlite3
+*.sql
+*.log
