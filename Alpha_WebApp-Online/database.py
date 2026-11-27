@@ -15,6 +15,71 @@ load_dotenv()
 MAX_SUBSTITUTIONS_PER_DAY = 4
 
 
+# Maps each substitution to its related absence records. Legacy records
+# that still use substitutions.absence_id are included until migrated.
+_SUBSTITUTION_ABSENCE_MAP_SQL = r"""
+SELECT
+        s.id AS substitution_id,
+        s.absence_id
+    FROM substitutions s
+    WHERE s.absence_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM substitution_absences sa
+          WHERE sa.substitution_id = s.id
+      )
+
+    UNION ALL
+
+    SELECT
+        sa.substitution_id,
+        sa.absence_id
+    FROM substitution_absences sa
+"""
+
+_SUBSTITUTION_ABSENCE_SUMMARY_SQL = r"""
+SELECT
+        linked.substitution_id,
+        MIN(a.date) AS absence_date,
+        MIN(a.day) AS absence_day,
+        GROUP_CONCAT(
+            DISTINCT absent_teacher.name
+            ORDER BY absent_teacher.name
+            SEPARATOR ', '
+        ) AS absent_teacher_names,
+        GROUP_CONCAT(
+            DISTINCT a.id
+            ORDER BY a.id
+            SEPARATOR ','
+        ) AS absence_ids
+    FROM (
+        SELECT
+        s.id AS substitution_id,
+        s.absence_id
+    FROM substitutions s
+    WHERE s.absence_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM substitution_absences sa
+          WHERE sa.substitution_id = s.id
+      )
+
+    UNION ALL
+
+    SELECT
+        sa.substitution_id,
+        sa.absence_id
+    FROM substitution_absences sa
+    ) AS linked
+    JOIN absences a
+      ON a.id = linked.absence_id
+    JOIN teachers absent_teacher
+      ON absent_teacher.id = a.teacher_id
+    GROUP BY linked.substitution_id
+"""
+
+
+
 def _database_config(include_database=True):
     """Build the TiDB connection settings from environment variables."""
     required = ("TIDB_HOST", "TIDB_USER", "TIDB_PASSWORD", "TIDB_DB_NAME")
@@ -30,19 +95,26 @@ def _database_config(include_database=True):
     if not re.fullmatch(r"[A-Za-z0-9_]+", database_name):
         raise RuntimeError("TIDB_DB_NAME contains unsupported characters.")
 
+    host = os.environ["TIDB_HOST"].strip()
     config = {
         "host": os.environ["TIDB_HOST"].strip(),
-        "port": int(os.getenv("TIDB_PORT", "4000")),
+        "port": int(os.getenv("TIDB_PORT", "3306")),
         "user": os.environ["TIDB_USER"].strip(),
         "password": os.environ["TIDB_PASSWORD"],
         "autocommit": False,
         "connection_timeout": 30,
-        # TiDB Cloud Starter public endpoints require TLS. certifi supplies
-        # a CA bundle and enables certificate + hostname verification.
-        "ssl_ca": certifi.where(),
-        "ssl_verify_cert": True,
-        "ssl_verify_identity": True,
     }
+
+    # Keep local MySQL development simple, but automatically require verified
+    # TLS for remote databases such as TiDB Cloud (including Render production).
+    if host.casefold() in {"localhost", "127.0.0.1", "::1"}:
+        config["ssl_disabled"] = True
+    else:
+        config.update({
+            "ssl_ca": certifi.where(),
+            "ssl_verify_cert": True,
+            "ssl_verify_identity": True,
+        })
 
     if include_database:
         config["database"] = database_name
@@ -72,161 +144,77 @@ def create_database():
 
 
 def initialize_database():
-    conn = mysql.connector.connect(**_database_config())
-    c = conn.cursor()
-def load_substitution_cache(absence_date, day):
+    """Verify the configured database is reachable; schema changes are migrated explicitly."""
+    conn = connect_db()
+    conn.close()
 
+def load_substitution_cache(absence_date, day):
     conn = connect_db()
     c = conn.cursor()
 
-    cache = {}
+    try:
+        cache = {}
 
-    # -----------------------------
-    # All Teacher IDs
-    # -----------------------------
-    c.execute("""
-        SELECT id,name,subject
-        FROM teachers
-    """)
+        c.execute("SELECT id, name, subject FROM teachers")
+        teacher_rows = c.fetchall()
+        cache["teacher_ids"] = [row[0] for row in teacher_rows]
+        cache["teacher_names"] = {row[0]: row[1] for row in teacher_rows}
+        cache["teacher_subjects"] = {row[0]: row[2] for row in teacher_rows}
 
-    teacher_rows=c.fetchall()
-
-    cache["teacher_ids"] = [row[0]for row in teacher_rows]
-
-    cache["teacher_names"]={row[0]:row[1] for row in teacher_rows}
-
-    cache["teacher_subjects"]={row[0]:row[2] for row in teacher_rows}
-
-    # -----------------------------
-    # Timetables
-    # -----------------------------
-    c.execute("""
-        SELECT
-            teacher_id,
-            period1,
-            period2,
-            period3,
-            period4,
-            period5,
-            period6,
-            period7,
-            period8,
-            period9
-
-        FROM timetable
-
-        WHERE day=%s
-    """, (day,))
-
-    cache["timetables"] = {}
-
-    cache["free_periods"] = {}
-
-    cache["working_periods"] = {}
-
-    for row in c.fetchall():
-
-        teacher_id = row[0]
-
-        periods = list(row[1:])
-
-        cache["timetables"][teacher_id] = periods
-
-        cache["free_periods"][teacher_id] = periods.count("Free")
-
-        working = []
-        for p in periods:
-
-            if p == "Free":
-                working.append(False)
-            else:
-                working.append(True)
-
-        cache["working_periods"][teacher_id] = working
-
-    # -----------------------------
-    # Teacher Classes
-    # -----------------------------
-    c.execute("""
-        SELECT
-            teacher_id,
-            class_name
-
-        FROM teacher_classes
-    """)
-
-    cache["teacher_classes"] = {}
-
-    for teacher_id, class_name in c.fetchall():
-
-        cache["teacher_classes"].setdefault(
-            teacher_id,
-            set()
-        ).add(class_name)
-
-    # -----------------------------
-    # Today's Absent Teachers
-    # -----------------------------
-    c.execute("""
-        SELECT teacher_id
-
-        FROM absences
-
-        WHERE date=%s
-    """, (absence_date,))
-
-    cache["absent_teachers"] = {
-
-        row[0]
-
-        for row in c.fetchall()
-
-    }
-
-    # -----------------------------
-    # Today's Substitutions
-    # -----------------------------
-    c.execute("""
-        SELECT
-
-            s.substitute_teacher_id,
-
-            s.period
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id=a.id
-
-        WHERE a.date=%s
-
-        AND s.substitute_teacher_id IS NOT NULL
-    """, (absence_date,))
-
-    cache["assigned_periods"] = {}
-
-    cache["substitution_count"] = {}
-
-    for teacher_id, period in c.fetchall():
-
-        cache["assigned_periods"].setdefault(
-            teacher_id,
-            set()
-        ).add(period)
-
-        cache["substitution_count"][teacher_id] = (
-
-            cache["substitution_count"].get(
+        c.execute("""
+            SELECT
                 teacher_id,
-                0
-            ) + 1
+                period1, period2, period3, period4, period5,
+                period6, period7, period8, period9
+            FROM timetable
+            WHERE day=%s
+        """, (day,))
 
-        )
+        cache["timetables"] = {}
+        cache["free_periods"] = {}
+        cache["working_periods"] = {}
 
-    conn.close()
+        for row in c.fetchall():
+            teacher_id = row[0]
+            periods = list(row[1:])
+            cache["timetables"][teacher_id] = periods
+            cache["free_periods"][teacher_id] = periods.count("Free")
+            cache["working_periods"][teacher_id] = [p != "Free" for p in periods]
 
-    return cache
+        c.execute("SELECT teacher_id, class_name FROM teacher_classes")
+        cache["teacher_classes"] = {}
+        for teacher_id, class_name in c.fetchall():
+            cache["teacher_classes"].setdefault(teacher_id, set()).add(class_name)
+
+        c.execute("SELECT teacher_id FROM absences WHERE date=%s", (absence_date,))
+        cache["absent_teachers"] = {row[0] for row in c.fetchall()}
+
+        c.execute(f"""
+            SELECT s.substitute_teacher_id, s.period
+            FROM substitutions s
+            WHERE s.substitute_teacher_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+                  JOIN absences a ON a.id = linked.absence_id
+                  WHERE linked.substitution_id = s.id
+                    AND a.date = %s
+              )
+        """, (absence_date,))
+
+        cache["assigned_periods"] = {}
+        cache["substitution_count"] = {}
+        for teacher_id, period in c.fetchall():
+            cache["assigned_periods"].setdefault(teacher_id, set()).add(period)
+            cache["substitution_count"][teacher_id] = (
+                cache["substitution_count"].get(teacher_id, 0) + 1
+            )
+
+        return cache
+    finally:
+        c.close()
+        conn.close()
+
 
 def is_teacher_unavailable_on_day(
         teacher_name,
@@ -633,38 +621,27 @@ def get_absences_by_date(date):
     return absences
 
 def get_all_substitutions_report():
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                absence_info.absence_date,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                t.name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers t
+              ON s.substitute_teacher_id = t.id
+            ORDER BY absence_info.absence_date DESC, s.period
+        """)
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-
-        a.date,
-        s.period,
-        s.class_name,
-        t.name
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-
-        ON s.substitute_teacher_id = t.id
-
-        ORDER BY a.date DESC, s.period
-        """
-    )
-
-    records = c.fetchall()
-
-    conn.close()
-
-    return records
 
 def get_all_absences_report():
 
@@ -908,31 +885,21 @@ def search_absences(name="", date=""):
     return absences
 
 def count_substitutions(date):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT COUNT(*)
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            WHERE absence_info.absence_date = %s
+        """, (date,))
+        return c.fetchone()[0]
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT COUNT(*)
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id=a.id
-
-        WHERE a.date=%s
-        """,
-
-        (date,)
-    )
-
-    count = c.fetchone()[0]
-
-    conn.close()
-
-    return count
 
 def count_absences_today(date):
 
@@ -958,192 +925,93 @@ def count_absences_today(date):
     return count
 
 def count_substitutions_today_dashboard(date):
+    return count_substitutions(date)
 
-    conn = connect_db()
-    c = conn.cursor()
-
-    c.execute(
-        """
-        SELECT COUNT(*)
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id=a.id
-
-        WHERE a.date=%s
-        """,
-
-        (date,)
-    )
-
-    count = c.fetchone()[0]
-
-    conn.close()
-
-    return count
 
 def fetch_only_today_substitutions(today_date):
-
     conn = connect_db()
-
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                s.period,
+                absence_info.absent_teacher_names,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                substitute_teacher.name,
+                s.manual_substitute_name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers substitute_teacher
+              ON s.substitute_teacher_id = substitute_teacher.id
+            WHERE absence_info.absence_date = %s
+            ORDER BY s.period, display_class
+        """, (today_date,))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-            s.period,
-            absent_teacher.name,
-            s.class_name,
-            substitute_teacher.name,
-            s.manual_substitute_name
-
-        FROM substitutions s
-
-        JOIN absences a
-        ON s.absence_id = a.id
-
-        JOIN teachers absent_teacher
-        ON a.teacher_id = absent_teacher.id
-
-        LEFT JOIN teachers substitute_teacher
-        ON s.substitute_teacher_id = substitute_teacher.id
-
-        WHERE a.date = %s
-
-        ORDER BY s.period
-        """,
-
-        (today_date,)
-    )
-
-    records = c.fetchall()
-
-    c.close()
-
-    conn.close()
-
-    return records
 
 def count_unavailable_substitutions(date):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT COUNT(*)
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            WHERE absence_info.absence_date = %s
+              AND s.substitute_teacher_id IS NULL
+              AND (s.manual_substitute_name IS NULL OR TRIM(s.manual_substitute_name) = '')
+        """, (date,))
+        return c.fetchone()[0]
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT COUNT(*)
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id=a.id
-
-        WHERE
-
-        a.date=%s
-
-        AND
-
-        s.substitute_teacher_id IS NULL
-        AND (s.manual_substitute_name IS NULL OR TRIM(s.manual_substitute_name) = '')
-        """,
-
-        (date,)
-    )
-
-    count = c.fetchone()[0]
-
-    conn.close()
-
-    return count
 
 def get_dashboard_stats(date):
-
     conn = connect_db()
     c = conn.cursor()
-
     try:
-
-        # Total teachers
-        c.execute(
-            """
-            SELECT COUNT(*)
-            FROM teachers
-            """
-        )
-
+        c.execute("SELECT COUNT(*) FROM teachers")
         total_teachers = c.fetchone()[0]
 
-
-        # Today's absences
-        c.execute(
-            """
-            SELECT COUNT(*)
-            FROM absences
-            WHERE date=%s
-            """,
-            (date,)
-        )
-
+        c.execute("SELECT COUNT(*) FROM absences WHERE date=%s", (date,))
         absences_today = c.fetchone()[0]
 
-
-        # Today's substitutions
-        c.execute(
-            """
+        c.execute(f"""
             SELECT COUNT(*)
             FROM substitutions s
-
-            JOIN absences a
-            ON s.absence_id = a.id
-
-            WHERE a.date=%s
-            """,
-            (date,)
-        )
-
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            WHERE absence_info.absence_date = %s
+        """, (date,))
         substitutions_today = c.fetchone()[0]
 
-
-        # Today's unavailable substitutions
-        c.execute(
-            """
+        c.execute(f"""
             SELECT COUNT(*)
             FROM substitutions s
-
-            JOIN absences a
-            ON s.absence_id = a.id
-
-            WHERE
-                a.date=%s
-
-                AND
-
-                s.substitute_teacher_id IS NULL
-
-                AND (s.manual_substitute_name IS NULL OR TRIM(s.manual_substitute_name) = '')
-            """,
-            (date,)
-        )
-
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            WHERE absence_info.absence_date = %s
+              AND s.substitute_teacher_id IS NULL
+              AND (s.manual_substitute_name IS NULL OR TRIM(s.manual_substitute_name) = '')
+        """, (date,))
         unavailable_today = c.fetchone()[0]
-
 
         return {
             "total_teachers": total_teachers,
             "absences_today": absences_today,
             "substitutions_today": substitutions_today,
-            "unavailable_today": unavailable_today
+            "unavailable_today": unavailable_today,
         }
-
-
     finally:
-
         c.close()
         conn.close()
+
 
 def search_teachers(name):
 
@@ -1171,44 +1039,28 @@ def search_teachers(name):
     return teachers
 
 def fetch_substitutions_by_date(date):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                absence_info.absence_date,
+                absence_info.absence_day,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                t.name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+            WHERE absence_info.absence_date = %s
+            ORDER BY s.period
+        """, (date,))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-
-        a.date,
-        a.day,
-        s.period,
-        s.class_name,
-        t.name
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date=%s
-
-        ORDER BY
-        s.period
-        """,
-
-        (date,)
-    )
-
-    substitutions = c.fetchall()
-
-    conn.close()
-
-    return substitutions
 
 def count_teachers():
 
@@ -1229,41 +1081,31 @@ def count_teachers():
     return count
 
 def get_today_substitutions(date):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                CASE
+                    WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                        THEN s.manual_substitute_name
+                    WHEN t.name IS NOT NULL THEN t.name
+                    ELSE 'Substitute Not Available'
+                END AS substitute_name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+            WHERE absence_info.absence_date = %s
+            ORDER BY s.period, display_class
+        """, (date,))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-
-        s.period,
-        s.class_name,
-        t.name
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date=%s
-
-        ORDER BY s.period
-        """,
-
-        (date,)
-    )
-
-    substitutions = c.fetchall()
-
-    conn.close()
-
-    return substitutions
 
 def get_my_absences(teacher_id):
 
@@ -1294,40 +1136,26 @@ def get_my_absences(teacher_id):
     return absences
 
 def get_my_substitutions(teacher_id):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                absence_info.absence_date,
+                absence_info.absence_day,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            WHERE s.substitute_teacher_id = %s
+            ORDER BY absence_info.absence_date DESC, s.period
+        """, (teacher_id,))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-
-        a.date,
-        a.day,
-        s.period,
-        s.class_name
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        WHERE s.substitute_teacher_id = %s
-
-        ORDER BY
-        a.date DESC,
-        s.period
-        """,
-
-        (teacher_id,)
-    )
-
-    substitutions = c.fetchall()
-
-    conn.close()
-
-    return substitutions
 
 def get_teacher_full_timetable(teacher_id):
 
@@ -1383,127 +1211,66 @@ def count_free_periods(
     return count
 
 
-def has_three_consecutive_periods(
-        teacher_id,
-        day,
-        period,
-        date):
+def has_three_consecutive_periods(teacher_id, day, period, date):
+    timetable = get_teacher_timetable_for_day(teacher_id, day)
+    if not timetable:
+        return False
 
-    # Get the timetable
-    timetable = get_teacher_timetable_for_day(
-        teacher_id,
-        day
-    )
+    working = [value != "Free" for value in timetable]
 
-    # Convert to working/free periods
-    working = []
-
-    for i in range(1, 10):
-
-        if timetable[i - 1] == "Free":
-
-            working.append(False)
-
-        else:
-
-            working.append(True)
-
-    # Mark already assigned substitutions
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT s.period
+            FROM substitutions s
+            WHERE s.substitute_teacher_id = %s
+              AND EXISTS (
+                  SELECT 1
+                  FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+                  JOIN absences a ON a.id = linked.absence_id
+                  WHERE linked.substitution_id = s.id
+                    AND a.date = %s
+              )
+        """, (teacher_id, date))
+        assigned_periods = c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT period
+    for (assigned_period,) in assigned_periods:
+        working[assigned_period - 1] = True
 
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        WHERE
-
-        s.substitute_teacher_id = %s
-
-        AND
-
-        a.date = %s
-        """,
-
-        (
-            teacher_id,
-            date
-        )
-    )
-
-    assigned_periods = c.fetchall()
-
-    conn.close()
-
-    for p in assigned_periods:
-
-        working[p[0] - 1] = True
-
-    # Simulate assigning this substitution
     working[period - 1] = True
-
-    # Check for more than 3 consecutive periods
-    count = 0
-
+    consecutive = 0
     for status in working:
-
-        if status:
-
-            count += 1
-
-            if count > 3:
-
-                return True
-
-        else:
-
-            count = 0
-
+        consecutive = consecutive + 1 if status else 0
+        if consecutive > 3:
+            return True
     return False
 
-def count_substitutions_today(
-        teacher_id,
-        absence_date):
 
+def count_substitutions_today(teacher_id, absence_date):
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT COUNT(*)
+            FROM substitutions s
+            WHERE s.substitute_teacher_id = %s
+              AND EXISTS (
+                  SELECT 1
+                  FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+                  JOIN absences a ON a.id = linked.absence_id
+                  WHERE linked.substitution_id = s.id
+                    AND a.date = %s
+              )
+        """, (teacher_id, absence_date))
+        return c.fetchone()[0]
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT COUNT(*)
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        WHERE
-
-        s.substitute_teacher_id = %s
-
-        AND
-
-        a.date = %s
-        """,
-
-        (
-            teacher_id,
-            absence_date
-        )
-    )
-
-    count = c.fetchone()[0]
-
-    conn.close()
-
-    return count
 
 def is_teacher_absent(
         teacher_id,
@@ -1575,135 +1342,123 @@ def get_teacher_timetable_for_day(
     return timetable
 
 def insert_substitutions_batch(substitutions):
+    """Insert each substitution once and associate all relevant absences."""
+    if not substitutions:
+        return
 
     conn = connect_db()
     c = conn.cursor()
-
     try:
-
-        query = """
-            INSERT INTO substitutions(
-                absence_id,
-                substitute_teacher_id,
-                period,
-                class_name,
-                manual_substitute_name
-            )
-
-            VALUES(%s, %s, %s, %s, %s)
-        """
-
-        values = []
-
         for item in substitutions:
+            absence_ids = item.get("absence_ids") or []
+            if not absence_ids and item.get("absence_id") is not None:
+                absence_ids = [item["absence_id"]]
 
-            values.append(
-                (
-                    item["absence_id"],
-                    item["teacher_id"],
-                    item["period"],
-                    item["class_name"],
-                    item["manual_substitute_name"]
+            # Keep IDs unique and reject empty associations.
+            absence_ids = list(dict.fromkeys(int(value) for value in absence_ids))
+            if not absence_ids:
+                raise ValueError("Every substitution must be linked to at least one absence.")
+
+            c.execute("""
+                INSERT INTO substitutions (
+                    absence_id,
+                    substitute_teacher_id,
+                    period,
+                    class_name,
+                    manual_substitute_name,
+                    group_label
                 )
-            )
+                VALUES (NULL, %s, %s, %s, %s, %s)
+            """, (
+                item.get("teacher_id"),
+                item["period"],
+                item["class_name"],
+                item.get("manual_substitute_name"),
+                item.get("group_label") or None,
+            ))
 
-        c.executemany(
-            query,
-            values
-        )
+            substitution_id = c.lastrowid
+            c.executemany("""
+                INSERT INTO substitution_absences (substitution_id, absence_id)
+                VALUES (%s, %s)
+            """, [(substitution_id, absence_id) for absence_id in absence_ids])
 
         conn.commit()
-
     except Exception:
-
         conn.rollback()
-
         raise
-
     finally:
-
         c.close()
         conn.close()
 
+
 def insert_substitution(
-        absence_id,
-        substitute_teacher_id,
-        period,
-        class_name,
-        manual_substitute_name=None):
+        absence_id=None,
+        substitute_teacher_id=None,
+        period=None,
+        class_name=None,
+        manual_substitute_name=None,
+        group_label=None,
+        absence_ids=None):
+    """Insert a single substitution with one or more associated absences."""
+    related_absence_ids = absence_ids or ([] if absence_id is None else [absence_id])
+    related_absence_ids = list(dict.fromkeys(int(value) for value in related_absence_ids))
+    if not related_absence_ids:
+        raise ValueError("A substitution must be linked to at least one absence.")
 
     conn = connect_db()
     c = conn.cursor()
-
-    c.execute(
-        """
-        INSERT INTO substitutions(
-
-        absence_id,
-
-        substitute_teacher_id,
-
-        period,
-
-        class_name,
-
-        manual_substitute_name
-
-        )
-
-        VALUES(%s,%s,%s,%s,%s)
-        """,
-
-        (
-            absence_id,
+    try:
+        c.execute("""
+            INSERT INTO substitutions (
+                absence_id, substitute_teacher_id, period,
+                class_name, manual_substitute_name, group_label
+            )
+            VALUES (NULL, %s, %s, %s, %s, %s)
+        """, (
             substitute_teacher_id,
             period,
             class_name,
-            manual_substitute_name
-        )
-    )
+            manual_substitute_name,
+            group_label or None,
+        ))
+        substitution_id = c.lastrowid
+        c.executemany("""
+            INSERT INTO substitution_absences (substitution_id, absence_id)
+            VALUES (%s, %s)
+        """, [(substitution_id, linked_id) for linked_id in related_absence_ids])
+        conn.commit()
+        return substitution_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
 
-    conn.commit()
-    conn.close()
 
-def is_teacher_already_assigned(
-        teacher_id,
-        absence_date,
-        period):
-
+def is_teacher_already_assigned(teacher_id, absence_date, period):
     conn = connect_db()
     c = conn.cursor()
-
-    c.execute(
-        """
-        SELECT s.id
-
-        FROM substitutions s
-
-        JOIN absences a
-
-        ON s.absence_id = a.id
-
-        WHERE
-        s.substitute_teacher_id = %s
-        AND
-        a.date = %s
-        AND
-        s.period = %s
-        """,
-
-        (
-            teacher_id,
-            absence_date,
-            period
-        )
-    )
-
-    assigned = c.fetchone()
-
-    conn.close()
-
-    return assigned is not None
+    try:
+        c.execute(f"""
+            SELECT s.id
+            FROM substitutions s
+            WHERE s.substitute_teacher_id = %s
+              AND s.period = %s
+              AND EXISTS (
+                  SELECT 1
+                  FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+                  JOIN absences a ON a.id = linked.absence_id
+                  WHERE linked.substitution_id = s.id
+                    AND a.date = %s
+              )
+            LIMIT 1
+        """, (teacher_id, period, absence_date))
+        return c.fetchone() is not None
+    finally:
+        c.close()
+        conn.close()
 
 def is_teacher_free(
         teacher_id,
@@ -1767,101 +1522,48 @@ def absence_exists(
 
     return absence is not None
 
-def search_today_substitutions_with_absent_teacher(
-        teacher_name="",
-        date=""):
-
+def search_today_substitutions_with_absent_teacher(teacher_name="", date=""):
     conn = connect_db()
     c = conn.cursor()
-
-    query = """
-    SELECT
-
-        a.date,
-
-        a.day,
-
-        absent_teacher.name AS absent_teacher_name,
-
-        s.period,
-
-        s.class_name,
-
-        CASE
-
-            WHEN s.manual_substitute_name IS NOT NULL
-            THEN s.manual_substitute_name
-
-            WHEN substitute_teacher.name IS NOT NULL
-            THEN substitute_teacher.name
-
-            ELSE 'Substitute Not Available'
-
-        END AS substitute_name
-
-    FROM substitutions s
-
-    JOIN absences a
-    ON s.absence_id = a.id
-
-    JOIN teachers absent_teacher
-    ON a.teacher_id = absent_teacher.id
-
-    LEFT JOIN teachers AS substitute_teacher
-    ON s.substitute_teacher_id = substitute_teacher.id
-
-    WHERE 1=1
+    query = f"""
+        SELECT
+            absence_info.absence_date,
+            absence_info.absence_day,
+            absence_info.absent_teacher_names,
+            s.period,
+            COALESCE(s.group_label, s.class_name) AS display_class,
+            CASE
+                WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                    THEN s.manual_substitute_name
+                WHEN substitute_teacher.name IS NOT NULL
+                    THEN substitute_teacher.name
+                ELSE 'Substitute Not Available'
+            END AS substitute_name
+        FROM substitutions s
+        JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+          ON absence_info.substitution_id = s.id
+        LEFT JOIN teachers AS substitute_teacher
+          ON s.substitute_teacher_id = substitute_teacher.id
+        WHERE 1=1
     """
-
     values = []
-
     if teacher_name:
-
         query += """
-        AND LOWER(
-
-            COALESCE(
-                s.manual_substitute_name,
-                substitute_teacher.name,
-                ''
-            )
-
-        ) LIKE %s
+            AND LOWER(COALESCE(s.manual_substitute_name, substitute_teacher.name, '')) LIKE %s
         """
-
-        values.append(
-            "%" + teacher_name.lower() + "%"
-        )
-
+        values.append("%" + teacher_name.lower() + "%")
     if date:
-
-        query += """
-        AND a.date = %s
-        """
-
+        query += " AND absence_info.absence_date = %s"
         values.append(date)
+    query += " ORDER BY absence_info.absence_date DESC, s.period ASC, display_class ASC"
 
-    query += """
-    ORDER BY
+    try:
+        c.execute(query, tuple(values))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-        a.date DESC,
-
-        s.period ASC,
-
-        absent_teacher.name ASC
-    """
-
-    c.execute(
-        query,
-        tuple(values)
-    )
-
-    substitutions = c.fetchall()
-
-    c.close()
-    conn.close()
-
-    return substitutions
 
 def get_teacher_id(name):
 
@@ -1890,32 +1592,34 @@ def get_teacher_id(name):
     return teacher[0]
 
 def delete_absence(absence_id):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        # Remove legacy one-to-one substitution records; new grouped records
+        # have absence_id=NULL and are governed by substitution_absences.
+        c.execute("DELETE FROM substitutions WHERE absence_id=%s", (absence_id,))
 
-    # Delete substitutions generated from this absence
-    c.execute(
-        """
-        DELETE FROM substitutions
-        WHERE absence_id=%s
-        """,
+        # The FK cascades only the matching link row for grouped substitutions.
+        c.execute("DELETE FROM absences WHERE id=%s", (absence_id,))
 
-        (absence_id,)
-    )
+        # Remove grouped substitution parents that no longer have any absences.
+        c.execute("""
+            DELETE FROM substitutions
+            WHERE absence_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM substitution_absences sa
+                  WHERE sa.substitution_id = substitutions.id
+              )
+        """)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
 
-    # Delete the absence itself
-    c.execute(
-        """
-        DELETE FROM absences
-        WHERE id=%s
-        """,
-
-        (absence_id,)
-    )
-
-    conn.commit()
-    conn.close()
 
 def search_upcoming_absences(name="", date=""):
 
@@ -2298,34 +2002,30 @@ def get_teacher_timetable(teacher_id):
     return timetable
 
 def delete_teacher(teacher_id):
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute("DELETE FROM timetable WHERE teacher_id=%s", (teacher_id,))
+        c.execute("DELETE FROM absences WHERE teacher_id=%s", (teacher_id,))
+        c.execute("DELETE FROM substitutions WHERE substitute_teacher_id=%s", (teacher_id,))
+        c.execute("""
+            DELETE FROM substitutions
+            WHERE absence_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM substitution_absences sa
+                  WHERE sa.substitution_id = substitutions.id
+              )
+        """)
+        c.execute("DELETE FROM teachers WHERE id=%s", (teacher_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
 
-    # Delete dependent records first
-    c.execute(
-        "DELETE FROM timetable WHERE teacher_id=%s",
-        (teacher_id,)
-    )
-
-    c.execute(
-        "DELETE FROM absences WHERE teacher_id=%s",
-        (teacher_id,)
-    )
-
-    c.execute(
-        "DELETE FROM substitutions WHERE substitute_teacher_id=%s",
-        (teacher_id,)
-    )
-
-    # Finally delete teacher
-    c.execute(
-        "DELETE FROM teachers WHERE id=%s",
-        (teacher_id,)
-    )
-
-    conn.commit()
-    conn.close()
 
 def fetch_all_teachers():
     conn = connect_db()
@@ -2382,97 +2082,42 @@ def get_all_teacher_ids():
         for teacher in teachers
     ]
 
-def search_substitutions(
-        teacher_name="",
-        date=""):
-
+def search_substitutions(teacher_name="", date=""):
     conn = connect_db()
     c = conn.cursor()
-
-    query = """
-    SELECT
-
-    a.date,
-
-    a.day,
-
-    s.period,
-
-    s.class_name,
-
-    CASE
-
-        WHEN s.manual_substitute_name IS NOT NULL
-        THEN s.manual_substitute_name
-
-        WHEN t.name IS NOT NULL
-        THEN t.name
-
-        ELSE 'Substitute Not Available'
-
-    END AS substitute_name
-
-    FROM substitutions s
-
-    JOIN absences a
-
-    ON s.absence_id = a.id
-
-    LEFT JOIN teachers t
-
-    ON s.substitute_teacher_id = t.id
-
-    WHERE 1=1
+    query = f"""
+        SELECT
+            absence_info.absence_date,
+            absence_info.absence_day,
+            s.period,
+            COALESCE(s.group_label, s.class_name) AS display_class,
+            CASE
+                WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                    THEN s.manual_substitute_name
+                WHEN t.name IS NOT NULL THEN t.name
+                ELSE 'Substitute Not Available'
+            END AS substitute_name
+        FROM substitutions s
+        JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+          ON absence_info.substitution_id = s.id
+        LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+        WHERE 1=1
     """
-
     values = []
-
     if teacher_name:
-
-        query += """
-        AND LOWER(
-
-            COALESCE(
-                s.manual_substitute_name,
-                t.name,
-                ''
-            )
-
-        ) LIKE %s
-        """
-
-        values.append(
-            "%" + teacher_name.lower() + "%"
-        )
-
+        query += " AND LOWER(COALESCE(s.manual_substitute_name, t.name, '')) LIKE %s"
+        values.append("%" + teacher_name.lower() + "%")
     if date:
+        query += " AND absence_info.absence_date = %s"
+        values.append(date)
+    query += " ORDER BY absence_info.absence_date DESC, s.period"
+    try:
+        c.execute(query, tuple(values))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-        query += """
-        AND a.date=%s
-        """
-
-        values.append(
-            date
-        )
-
-    query += """
-    ORDER BY
-
-    a.date DESC,
-
-    s.period
-    """
-
-    c.execute(
-        query,
-        tuple(values)
-    )
-
-    substitutions = c.fetchall()
-
-    conn.close()
-
-    return substitutions
 
 def record_absence(
         teacher_id,
@@ -2534,263 +2179,137 @@ def get_teacher_name(teacher_id):
 
     return None
 
-def search_upcoming_substitutions(
-        teacher_name="",
-        date=""):
-
+def search_upcoming_substitutions(teacher_name="", date=""):
     conn = connect_db()
     c = conn.cursor()
-
-    query = """
+    query = f"""
         SELECT
-            a.date,
-            a.day,
+            absence_info.absence_date,
+            absence_info.absence_day,
             s.period,
-            s.class_name,
-
+            COALESCE(s.group_label, s.class_name) AS display_class,
             CASE
-
-                WHEN s.manual_substitute_name IS NOT NULL
-                THEN s.manual_substitute_name
-
-                WHEN t.name IS NOT NULL
-                THEN t.name
-
+                WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                    THEN s.manual_substitute_name
+                WHEN t.name IS NOT NULL THEN t.name
                 ELSE 'Substitute Not Available'
-
             END AS substitute_name
-
         FROM substitutions s
-
-        JOIN absences a
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date > CURDATE()
+        JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+          ON absence_info.substitution_id = s.id
+        LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+        WHERE absence_info.absence_date > CURDATE()
     """
-
     values = []
-
     if teacher_name:
-
-        query += """
-            AND LOWER(
-                COALESCE(
-                    s.manual_substitute_name,
-                    t.name,
-                    ''
-                )
-            ) LIKE %s
-        """
-
-        values.append(
-            "%" + teacher_name.lower() + "%"
-        )
-
+        query += " AND LOWER(COALESCE(s.manual_substitute_name, t.name, '')) LIKE %s"
+        values.append("%" + teacher_name.lower() + "%")
     if date:
-
-        query += """
-            AND a.date = %s
-        """
-
+        query += " AND absence_info.absence_date = %s"
         values.append(date)
+    query += " ORDER BY absence_info.absence_date ASC, s.period"
+    try:
+        c.execute(query, tuple(values))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    query += """
-        ORDER BY
-            a.date ASC,
-            s.period
-    """
-
-    c.execute(
-        query,
-        tuple(values)
-    )
-
-    substitutions = c.fetchall()
-
-    c.close()
-    conn.close()
-
-    return substitutions
 
 def fetch_upcoming_substitutions():
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                absence_info.absence_date,
+                absence_info.absence_day,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                CASE
+                    WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                        THEN s.manual_substitute_name
+                    WHEN t.name IS NOT NULL THEN t.name
+                    ELSE 'Substitute Not Available'
+                END AS substitute_name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+            WHERE absence_info.absence_date > CURDATE()
+            ORDER BY absence_info.absence_date ASC, s.period
+        """)
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-            a.date,
-            a.day,
-            s.period,
-            s.class_name,
 
-            CASE
-
-                WHEN s.manual_substitute_name IS NOT NULL
-                THEN s.manual_substitute_name
-
-                WHEN t.name IS NOT NULL
-                THEN t.name
-
-                ELSE 'Substitute Not Available'
-
-            END AS substitute_name
-
-        FROM substitutions s
-
-        JOIN absences a
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date > CURDATE()
-
-        ORDER BY
-            a.date ASC,
-            s.period
-        """
-    )
-
-    substitutions = c.fetchall()
-
-    c.close()
-    conn.close()
-
-    return substitutions
-
-def search_previous_substitutions(
-        teacher_name="",
-        date=""):
-
+def search_previous_substitutions(teacher_name="", date=""):
     conn = connect_db()
     c = conn.cursor()
-
-    query = """
+    query = f"""
         SELECT
-            a.date,
-            a.day,
+            absence_info.absence_date,
+            absence_info.absence_day,
             s.period,
-            s.class_name,
-
+            COALESCE(s.group_label, s.class_name) AS display_class,
             CASE
-
-                WHEN s.manual_substitute_name IS NOT NULL
-                THEN s.manual_substitute_name
-
-                WHEN t.name IS NOT NULL
-                THEN t.name
-
+                WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                    THEN s.manual_substitute_name
+                WHEN t.name IS NOT NULL THEN t.name
                 ELSE 'Substitute Not Available'
-
             END AS substitute_name
-
         FROM substitutions s
-
-        JOIN absences a
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date < CURDATE()
+        JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+          ON absence_info.substitution_id = s.id
+        LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+        WHERE absence_info.absence_date < CURDATE()
     """
-
     values = []
-
     if teacher_name:
-
-        query += """
-            AND LOWER(
-                COALESCE(
-                    s.manual_substitute_name,
-                    t.name,
-                    ''
-                )
-            ) LIKE %s
-        """
-
-        values.append(
-            "%" + teacher_name.lower() + "%"
-        )
-
+        query += " AND LOWER(COALESCE(s.manual_substitute_name, t.name, '')) LIKE %s"
+        values.append("%" + teacher_name.lower() + "%")
     if date:
-
-        query += """
-            AND a.date = %s
-        """
-
+        query += " AND absence_info.absence_date = %s"
         values.append(date)
+    query += " ORDER BY absence_info.absence_date DESC, s.period"
+    try:
+        c.execute(query, tuple(values))
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    query += """
-        ORDER BY
-            a.date DESC,
-            s.period
-    """
-
-    c.execute(
-        query,
-        tuple(values)
-    )
-
-    substitutions = c.fetchall()
-
-    c.close()
-    conn.close()
-
-    return substitutions
 
 def fetch_substitutions():
-
     conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(f"""
+            SELECT
+                absence_info.absence_date,
+                absence_info.absence_day,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS display_class,
+                CASE
+                    WHEN s.manual_substitute_name IS NOT NULL AND TRIM(s.manual_substitute_name) <> ''
+                        THEN s.manual_substitute_name
+                    WHEN t.name IS NOT NULL THEN t.name
+                    ELSE 'Substitute Not Available'
+                END AS substitute_name
+            FROM substitutions s
+            JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
+              ON absence_info.substitution_id = s.id
+            LEFT JOIN teachers t ON s.substitute_teacher_id = t.id
+            WHERE absence_info.absence_date < CURDATE()
+            ORDER BY absence_info.absence_date DESC, s.period
+        """)
+        return c.fetchall()
+    finally:
+        c.close()
+        conn.close()
 
-    c.execute(
-        """
-        SELECT
-            a.date,
-            a.day,
-            s.period,
-            s.class_name,
-
-            CASE
-
-                WHEN s.manual_substitute_name IS NOT NULL
-                THEN s.manual_substitute_name
-
-                WHEN t.name IS NOT NULL
-                THEN t.name
-
-                ELSE 'Substitute Not Available'
-
-            END AS substitute_name
-
-        FROM substitutions s
-
-        JOIN absences a
-        ON s.absence_id = a.id
-
-        LEFT JOIN teachers t
-        ON s.substitute_teacher_id = t.id
-
-        WHERE a.date < CURDATE()
-
-        ORDER BY
-            a.date DESC,
-            s.period
-        """
-    )
-
-    substitutions = c.fetchall()
-
-    c.close()
-    conn.close()
-
-    return substitutions
 
 def add_teacher(
         name,
@@ -3262,368 +2781,362 @@ def is_teacher_eligible_for_class(
 
     return False
 
-def generate_substitution_candidates(absence_ids):
+_TIMETABLE_CLASS_RE = re.compile(
+    r"^(?P<grade>PRE\s*KG|LKG|UKG|XII|XI|IX|VIII|VII|VI|V|IV|III|II|X|I)"
+    r"-(?P<section>[A-D](?:\+[A-D])?)(?:-(?P<label>.+))?$",
+    re.IGNORECASE,
+)
 
-    total_start = time.perf_counter()
 
-    suggestions = []
+def _class_group_type(label):
+    if not label:
+        return None
+    normalized = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
+    if normalized in {"math", "maths", "mathematics"}:
+        return "MATHS"
+    if normalized in {"bio", "biology"}:
+        return "BIO"
+    if "lab" in normalized and (normalized.startswith("phy") or "physics" in normalized):
+        return "PHYSICS_LAB"
+    if "lab" in normalized and (normalized.startswith("chem") or "chemistry" in normalized):
+        return "CHEMISTRY_LAB"
+    if "lab" in normalized and (normalized.startswith("cs") or "computer-science" in normalized):
+        return "CS_LAB"
+    if normalized in {"cs", "computer-science"}:
+        return "CS"
+    return None
 
-    # Process each absence
-    for absence_id in absence_ids:
 
-        absence_start = time.perf_counter()
+def _expand_timetable_class_entry(original_class_name, is_language_teacher, teacher_classes):
+    """Return class requirements with eligibility section separated from display label."""
+    if is_language_teacher:
+        return [{
+            "class_name": original_class_name,
+            "group_label": None,
+            "group_type": None,
+            "grade": get_grade_from_class(original_class_name),
+            "language_substitution": True,
+        }]
 
-        conn = connect_db()
-        c = conn.cursor()
+    match = _TIMETABLE_CLASS_RE.match(original_class_name.strip())
+    if match:
+        grade = match.group("grade").upper().replace("  ", " ")
+        sections = match.group("section").upper().split("+")
+        label = match.group("label")
+        expanded = []
+        for section in sections:
+            base_class = f"{grade}-{section}"
+            display_label = f"{base_class}-{label}" if label else None
+            expanded.append({
+                "class_name": base_class,
+                "group_label": display_label,
+                "group_type": _class_group_type(label),
+                "grade": grade,
+                "language_substitution": False,
+            })
+        return expanded
 
-        # Get absence details
-        c.execute(
-            """
-            SELECT
-                teacher_id,
-                date,
-                day
+    # Preserve the existing split/grade expansion rules for all other entries.
+    expanded = get_substitution_classes(
+        original_class_name,
+        False,
+        teacher_classes,
+    )
+    return [{
+        "class_name": item["class_name"],
+        "group_label": None,
+        "group_type": None,
+        "grade": item["grade"],
+        "language_substitution": item["language_substitution"],
+    } for item in expanded]
 
-            FROM absences
 
-            WHERE id=%s
-            """,
+def _merge_requirement_records(records, group_label):
+    ordered_records = sorted(records, key=lambda record: record["input_order"])
+    absence_ids = list(dict.fromkeys(
+        absence_id
+        for record in ordered_records
+        for absence_id in record["absence_ids"]
+    ))
+    absent_teacher_names = list(dict.fromkeys(
+        name
+        for record in ordered_records
+        for name in record["absent_teacher_names"]
+    ))
+    return {
+        "absence_id": absence_ids[0],
+        "absence_ids": absence_ids,
+        "period": ordered_records[0]["period"],
+        "class_name": ordered_records[0]["class_name"],
+        "group_label": group_label,
+        "absent_teacher_names": absent_teacher_names,
+        "absent_teacher": " + ".join(absent_teacher_names),
+        "language_substitution": False,
+        "input_order": min(record["input_order"] for record in ordered_records),
+    }
 
-            (absence_id,)
-        )
 
-        absence = c.fetchone()
+def _build_grouped_substitution_requirements(absence_rows, cache):
+    """Build substitution requirements and merge only timetable-defined pairs.
 
-        c.close()
-        conn.close()
+    Grouping is based on the same base section and period, never on teacher
+    names or teacher IDs:
+      - XI-A / XII-A: Maths + Biology
+      - XI-A / XII-A: CS + Biology
+      - XI-B / XII-B: CS + Maths
+      - Physics + Chemistry labs: existing same-section/same-period rule
+      - Shared CS Lab entries: existing same-section/same-period rule
+    """
+    raw_requirements = []
+    input_order = 0
 
-        print(
-            f"\nAbsence details query: "
-            f"{time.perf_counter() - absence_start:.4f} seconds"
-        )
-
-        # Safety check
-        if absence is None:
-            continue
-
-        absent_teacher_id, absence_date, day = absence
-
-        cache_start = time.perf_counter()
-
-        # Load all required data once
-        cache = load_substitution_cache(
-            absence_date,
-            day
-        )
-
-        print(
-            f"Cache loading: "
-            f"{time.perf_counter() - cache_start:.4f} seconds"
-        )
-
-        # Get absent teacher timetable
-        timetable = cache["timetables"].get(
-            absent_teacher_id
-        )
-
-        # Safety check
+    for absence_id, absent_teacher_id, _absence_date, day in absence_rows:
+        timetable = cache["timetables"].get(absent_teacher_id)
         if timetable is None:
             continue
 
-        teacher_ids = cache["teacher_ids"]
+        absent_teacher_name = cache["teacher_names"].get(absent_teacher_id, "Unknown Teacher")
+        subject = (cache["teacher_subjects"].get(absent_teacher_id) or "").strip().casefold()
+        is_language_teacher = subject == "language"
 
-
-        # ---------------------------------
-        # GET ABSENT TEACHER SUBJECT
-        # ---------------------------------
-
-        absent_teacher_subject = cache[
-            "teacher_subjects"
-        ].get(
-            absent_teacher_id,
-            ""
-        )
-
-
-        # Check whether absent teacher
-        # is a Language teacher
-
-        is_language_teacher = (
-
-            absent_teacher_subject
-            .strip()
-            .casefold()
-
-            ==
-
-            "language"
-        )
-
-
-        # Process all 9 periods
-        for period in range(1, 10):
-
-            original_class_name = timetable[
-                period - 1
-            ]
-
-            # Skip free periods
-            if original_class_name == "Free":
+        for period, original_class_name in enumerate(timetable, start=1):
+            if not original_class_name or original_class_name.strip().casefold() == "free":
                 continue
 
+            expanded = _expand_timetable_class_entry(
+                original_class_name,
+                is_language_teacher,
+                cache["teacher_classes"],
+            )
+            for item in expanded:
+                raw_requirements.append({
+                    "absence_id": absence_id,
+                    "absence_ids": [absence_id],
+                    "period": period,
+                    "class_name": item["class_name"],
+                    "group_label": item["group_label"],
+                    "group_type": item["group_type"],
+                    "grade": item["grade"],
+                    "language_substitution": item["language_substitution"],
+                    "absent_teacher_names": [absent_teacher_name],
+                    "absent_teacher": absent_teacher_name,
+                    "input_order": input_order,
+                })
+                input_order += 1
 
-            # ---------------------------------
-            # GET SUBSTITUTION REQUIREMENTS
-            # ---------------------------------
+    maths_bio_sections = {"XI-A", "XII-A"}
+    cs_bio_sections = {"XI-A", "XII-A"}
+    cs_maths_sections = {"XI-B", "XII-B"}
 
-            substitution_classes = (
-                get_substitution_classes(
+    maths_bio_buckets = {}
+    cs_bio_buckets = {}
+    cs_maths_buckets = {}
+    physics_chemistry_lab_buckets = {}
+    cs_lab_buckets = {}
+    independent = []
 
-                    original_class_name,
+    for requirement in raw_requirements:
+        group_type = requirement["group_type"]
+        period = requirement["period"]
+        base_class = requirement["class_name"]
+        bucket_key = (base_class, period)
 
-                    is_language_teacher,
+        if group_type == "MATHS" and base_class in maths_bio_sections:
+            maths_bio_buckets.setdefault(bucket_key, []).append(requirement)
+        elif group_type == "BIO" and base_class in maths_bio_sections:
+            maths_bio_buckets.setdefault(bucket_key, []).append(requirement)
+            cs_bio_buckets.setdefault(bucket_key, []).append(requirement)
+        elif group_type == "CS" and base_class in cs_bio_sections:
+            cs_bio_buckets.setdefault(bucket_key, []).append(requirement)
+        elif group_type in {"CS", "MATHS"} and base_class in cs_maths_sections:
+            cs_maths_buckets.setdefault(bucket_key, []).append(requirement)
+        elif group_type in {"PHYSICS_LAB", "CHEMISTRY_LAB"}:
+            physics_chemistry_lab_buckets.setdefault(bucket_key, []).append(requirement)
+        elif group_type == "CS_LAB":
+            cs_lab_buckets.setdefault(bucket_key, []).append(requirement)
+        else:
+            independent.append(requirement)
 
-                    cache["teacher_classes"]
-                )
+    consumed_record_ids = set()
+
+    # XI-A and XII-A: preserve the existing Maths + Biology pairing first.
+    # A Biology requirement is consumed only once, preventing it from being
+    # assigned to two grouped requirements in the same section and period.
+    for (base_class, period), records in maths_bio_buckets.items():
+        categories = {record["group_type"] for record in records}
+        if {"MATHS", "BIO"}.issubset(categories):
+            independent.append(_merge_requirement_records(
+                records,
+                f"{base_class}-Maths+Bio",
+            ))
+            consumed_record_ids.update(id(record) for record in records)
+        else:
+            # Defer Biology so that it can still pair with CS when Maths is
+            # not also an absent requirement at this section and period.
+            independent.extend(
+                record for record in records
+                if record["group_type"] == "MATHS"
             )
 
-
-            # Safety check
-            if not substitution_classes:
-                continue
-
-
-            # ---------------------------------
-            # PROCESS EACH REQUIREMENT
-            # ---------------------------------
-
-            for substitution_class in substitution_classes:
-
-                class_name = substitution_class[
-                    "class_name"
-                ]
-
-                candidates = []
-
-
-                # Check every teacher
-                for teacher_id in teacher_ids:
-
-                    # Skip the absent teacher
-                    if teacher_id == absent_teacher_id:
-                        continue
-
-
-                    # Skip teachers absent
-                    # on this date
-                    if teacher_id in cache[
-                            "absent_teachers"
-                    ]:
-                        continue
-
-                    # Get teacher name
-                    teacher_name = cache[
-                        "teacher_names"
-                        ].get(
-                        teacher_id,
-                        "Unknown Teacher")
-
-                    # Special availability rule
-                    if is_teacher_unavailable_on_day(
-                        teacher_name,
-                        day):
-
-                        continue
-
-
-                    # ---------------------------------
-                    # CHECK CLASS ELIGIBILITY
-                    # ---------------------------------
-
-                    if not is_teacher_eligible_for_class(
-
-                            teacher_id,
-
-                            substitution_class,
-
-                            cache["teacher_classes"]
-                    ):
-
-                        continue
-
-
-                    # Get teacher timetable
-                    teacher_timetable = cache[
-                        "timetables"
-                    ].get(
-                        teacher_id
-                    )
-
-
-                    # Safety check
-                    if teacher_timetable is None:
-                        continue
-
-
-                    # Teacher must be free
-                    if teacher_timetable[
-                            period - 1
-                    ] != "Free":
-
-                        continue
-
-
-                    # Teacher must not already
-                    # have substitution this period
-                    if period in cache[
-                            "assigned_periods"
-                    ].get(
-                            teacher_id,
-                            set()
-                    ):
-
-                        continue
-
-
-                    # Number of substitutions
-                    # already assigned today
-                    substitutions_today = cache[
-                        "substitution_count"
-                    ].get(
-                        teacher_id,
-                        0
-                    )
-
-
-                    # Warning if daily limit reached
-                    daily_limit_warning = (
-
-                        substitutions_today
-
-                        >=
-
-                        MAX_SUBSTITUTIONS_PER_DAY
-                    )
-
-
-                    # Number of free periods
-                    free_periods = cache[
-                        "free_periods"
-                    ].get(
-                        teacher_id,
-                        0
-                    )
-
-
-                    # Check continuous-period warning
-                    continuous_warning = (
-
-                        has_three_consecutive_periods_cached(
-
-                            cache,
-
-                            teacher_id,
-
-                            period
-                        )
-                    )
-
-
-                    # Same scoring logic
-                    score = (
-
-                        free_periods
-
-                        -
-
-                        substitutions_today
-                    )
-
-                    candidates.append(
-                        (
-                            teacher_id,
-
-                            teacher_name,
-
-                            score,
-
-                            continuous_warning,
-
-                            daily_limit_warning
-                        )
-                    )
-
-
-                # Preserve your EXACT
-                # current sorting
-                candidates.sort(
-                    key=lambda x: (
-                        x[3],
-                        x[4],
-                        -x[2]
-                    )
-                )
-
-
-                # ---------------------------------
-                # GET MANUAL FREE TEACHERS
-                # ---------------------------------
-
-                free_teachers = (
-                    get_manual_free_teachers(
-
-                        cache,
-
-                        period,
-
-                        absent_teacher_id,
-
-                        day
-                    )
-                )
-
-
-                # ---------------------------------
-                # ADD SUGGESTION
-                # ---------------------------------
-
-                suggestions.append(
-                    {
-                        "absence_id":
-                            absence_id,
-
-                        "period":
-                            period,
-
-                        "class_name":
-                            class_name,
-
-                        "absent_teacher":
-                            cache[
-                                "teacher_names"
-                            ].get(
-                                absent_teacher_id,
-                                "Unknown Teacher"
-                            ),
-
-                        "teachers":
-                            candidates,
-
-                        "free_teachers":
-                            free_teachers
-                    }
-                )
-
-
-        print(
-            f"\nTotal processing time: "
-            f"{time.perf_counter() - total_start:.4f} seconds"
-        )
-
-
-    # Preserve your existing final sorting
-    suggestions.sort(
-        key=lambda x: x["period"]
-    )
-
+    # XI-A and XII-A: keep the previously implemented CS + Biology rule.
+    # This runs after Maths + Biology and uses only unconsumed records.
+    for (base_class, period), records in cs_bio_buckets.items():
+        remaining_records = [
+            record for record in records
+            if id(record) not in consumed_record_ids
+        ]
+        categories = {record["group_type"] for record in remaining_records}
+        if {"CS", "BIO"}.issubset(categories):
+            independent.append(_merge_requirement_records(
+                remaining_records,
+                f"{base_class}-CS+Bio",
+            ))
+            consumed_record_ids.update(id(record) for record in remaining_records)
+        else:
+            independent.extend(remaining_records)
+
+    # XI-B and XII-B: add CS + Maths, grouped by section and period only.
+    for (base_class, period), records in cs_maths_buckets.items():
+        categories = {record["group_type"] for record in records}
+        if {"CS", "MATHS"}.issubset(categories):
+            independent.append(_merge_requirement_records(
+                records,
+                f"{base_class}-CS+Maths",
+            ))
+        else:
+            independent.extend(records)
+
+    # Physics + Chemistry Lab pairing is unchanged.
+    for (base_class, period), records in physics_chemistry_lab_buckets.items():
+        categories = {record["group_type"] for record in records}
+        if {"PHYSICS_LAB", "CHEMISTRY_LAB"}.issubset(categories):
+            independent.append(_merge_requirement_records(
+                records,
+                f"{base_class}-Physics+Chemistry Lab",
+            ))
+        else:
+            independent.extend(records)
+
+    # Shared CS Lab entries remain one requirement when one or both
+    # jointly assigned teachers are absent.
+    for (base_class, period), records in cs_lab_buckets.items():
+        independent.append(_merge_requirement_records(records, f"{base_class}-CS Lab"))
+
+    independent.sort(key=lambda item: (item["period"], item["input_order"], item["class_name"]))
+    return independent
+
+
+def generate_substitution_candidates(absence_ids):
+    total_start = time.perf_counter()
+    normalized_absence_ids = list(dict.fromkeys(int(value) for value in (absence_ids or [])))
+    if not normalized_absence_ids:
+        return []
+
+    conn = connect_db()
+    c = conn.cursor()
+    try:
+        placeholders = ",".join(["%s"] * len(normalized_absence_ids))
+        c.execute(f"""
+            SELECT id, teacher_id, date, day
+            FROM absences
+            WHERE id IN ({placeholders})
+        """, tuple(normalized_absence_ids))
+        fetched_rows = c.fetchall()
+    finally:
+        c.close()
+        conn.close()
+
+    rows_by_id = {row[0]: row for row in fetched_rows}
+    absence_rows = [rows_by_id[absence_id] for absence_id in normalized_absence_ids if absence_id in rows_by_id]
+    if not absence_rows:
+        return []
+
+    # The recording form normally submits one date. Group by date/day as a
+    # safeguard if the function is later reused with mixed-date IDs.
+    date_groups = {}
+    for row in absence_rows:
+        date_groups.setdefault((row[2], row[3]), []).append(row)
+
+    suggestions = []
+    for (absence_date, day), grouped_rows in date_groups.items():
+        cache_start = time.perf_counter()
+        cache = load_substitution_cache(absence_date, day)
+        print(f"Cache loading: {time.perf_counter() - cache_start:.4f} seconds")
+
+        requirements = _build_grouped_substitution_requirements(grouped_rows, cache)
+        teacher_ids = cache["teacher_ids"]
+        representative_absent_teacher_id = grouped_rows[0][1]
+
+        for requirement in requirements:
+            period = requirement["period"]
+            substitution_class = {
+                "class_name": requirement["class_name"],
+                "grade": requirement["grade"] if "grade" in requirement else get_grade_from_class(requirement["class_name"]),
+                "language_substitution": requirement["language_substitution"],
+            }
+            candidates = []
+
+            for teacher_id in teacher_ids:
+                # All absentees for this date are excluded, not just the
+                # teacher(s) associated with this particular requirement.
+                if teacher_id in cache["absent_teachers"]:
+                    continue
+
+                teacher_name = cache["teacher_names"].get(teacher_id, "Unknown Teacher")
+                if is_teacher_unavailable_on_day(teacher_name, day):
+                    continue
+
+                if not is_teacher_eligible_for_class(
+                    teacher_id,
+                    substitution_class,
+                    cache["teacher_classes"],
+                ):
+                    continue
+
+                teacher_timetable = cache["timetables"].get(teacher_id)
+                if teacher_timetable is None or teacher_timetable[period - 1] != "Free":
+                    continue
+
+                if period in cache["assigned_periods"].get(teacher_id, set()):
+                    continue
+
+                substitutions_today = cache["substitution_count"].get(teacher_id, 0)
+                daily_limit_warning = substitutions_today >= MAX_SUBSTITUTIONS_PER_DAY
+                free_periods = cache["free_periods"].get(teacher_id, 0)
+                continuous_warning = has_three_consecutive_periods_cached(cache, teacher_id, period)
+                score = free_periods - substitutions_today
+
+                candidates.append((
+                    teacher_id,
+                    teacher_name,
+                    score,
+                    continuous_warning,
+                    daily_limit_warning,
+                ))
+
+            # Preserve the original scoring and ordering exactly.
+            candidates.sort(key=lambda item: (item[3], item[4], -item[2]))
+
+            free_teachers = get_manual_free_teachers(
+                cache,
+                period,
+                representative_absent_teacher_id,
+                day,
+            )
+
+            suggestion = {
+                "absence_id": requirement["absence_ids"][0],
+                "absence_ids": requirement["absence_ids"],
+                "period": period,
+                "class_name": requirement["class_name"],
+                "group_label": requirement.get("group_label"),
+                "absent_teacher": requirement["absent_teacher"],
+                "absent_teacher_names": requirement["absent_teacher_names"],
+                "teachers": candidates,
+                "free_teachers": free_teachers,
+            }
+            suggestions.append(suggestion)
+
+    suggestions.sort(key=lambda item: item["period"])
+    print(f"Total processing time: {time.perf_counter() - total_start:.4f} seconds")
     return suggestions
