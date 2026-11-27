@@ -1,4 +1,7 @@
+import hmac
 import math
+import os
+import secrets
 from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
@@ -20,7 +23,119 @@ create_database()
 initialize_database()
 
 app = Flask(__name__)
-app.secret_key = "[nuh-nuh]"
+
+
+def load_secret_key():
+    """SECRET_KEY env var if set, else a random key generated once and kept
+    in a local .secret_key file (never hardcode this in source)."""
+    key = os.environ.get("SECRET_KEY")
+    if key:
+        return key
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".secret_key")
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            f.write(secrets.token_hex(32))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    with open(path) as f:
+        return f.read().strip()
+
+
+app.secret_key = load_secret_key()
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+# ---------------------------------------------------------------
+# CENTRAL ACCESS CONTROL  (fail-closed)
+# Every route is ADMIN-ONLY unless it is listed below.
+# New routes you add later are therefore protected by default.
+# ---------------------------------------------------------------
+PUBLIC_ENDPOINTS = {"login_page", "static"}
+
+# any logged-in user (admin or teacher)
+TEACHER_ENDPOINTS = {
+    "logout",
+    "teacher_dashboard",
+    "my_absences",
+    "my_substitutions",
+    "my_timetable",
+    "change_password",
+    "staff_password",
+    "today_substitutions",
+}
+
+# teachers may open these only for THEIR OWN teacher_id
+SELF_OR_ADMIN_ENDPOINTS = {
+    "timetable_page",
+    "export_timetable_pdf",
+    "export_timetable_excel",
+}
+
+
+@app.before_request
+def enforce_access_control():
+    endpoint = request.endpoint
+
+    if endpoint is None or endpoint in PUBLIC_ENDPOINTS:
+        return None
+
+    role = session.get("role")
+
+    if role is None:
+        return redirect(url_for("login_page"))
+
+    if role == "admin":
+        return None
+
+    if endpoint in TEACHER_ENDPOINTS:
+        return None
+
+    if endpoint in SELF_OR_ADMIN_ENDPOINTS:
+        own_id = session.get("teacher_id")
+        if own_id is not None and request.view_args.get("teacher_id") == own_id:
+            return None
+
+    flash("You are not authorised to open that page.", "danger")
+    return redirect(url_for("teacher_dashboard"))
+
+
+# ---------------------------------------------------------------
+# CSRF PROTECTION (no extra dependency)
+# Every POST must carry the secret token stored in the user's session.
+# Templates add it with:
+#   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+# ---------------------------------------------------------------
+def csrf_token():
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def verify_csrf_token():
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+
+    sent = request.form.get("csrf_token") or request.headers.get("X-CSRFToken", "")
+    expected = session.get("_csrf_token", "")
+
+    if expected and sent and hmac.compare_digest(sent, expected):
+        return None
+
+    flash(
+        "Your session expired or the request could not be verified. "
+        "Please try again.",
+        "danger"
+    )
+    return redirect(url_for("login_page"))
 
 @app.route("/home")
 def home():
@@ -101,189 +216,122 @@ def suggest_substitutions():
     "/preview_substitutions",
     methods=["POST"])
 def preview_substitutions():
+    try:
+        count = int(request.form.get("count", "0"))
+    except (TypeError, ValueError):
+        flash("Invalid substitution preview request.", "danger")
+        return redirect(url_for("suggest_substitutions"))
 
-    count = int(
-        request.form["count"]
-    )
+    if count < 0 or count > 100:
+        flash("Invalid number of substitution requirements.", "danger")
+        return redirect(url_for("suggest_substitutions"))
 
+    pending_ids = {int(value) for value in session.get("pending_absence_ids", [])}
     preview_data = []
-
-    # Stores:
-    # (normalized teacher name, period)
     assigned_substitutes = set()
-
+    seen_requirements = set()
 
     for i in range(1, count + 1):
+        try:
+            period = int(request.form[f"period_{i}"])
+        except (KeyError, TypeError, ValueError):
+            flash("A substitution requirement has an invalid period.", "danger")
+            return redirect(url_for("suggest_substitutions"))
 
-        absence_id = int(
-            request.form[f"absence_id_{i}"]
+        if period < 1 or period > 9:
+            flash("A substitution requirement has an invalid period.", "danger")
+            return redirect(url_for("suggest_substitutions"))
+
+        raw_ids = request.form.get(f"absence_ids_{i}", "").strip()
+        if raw_ids:
+            try:
+                absence_ids = list(dict.fromkeys(int(value.strip()) for value in raw_ids.split(",") if value.strip()))
+            except ValueError:
+                flash("An absence association is invalid. Please regenerate the suggestions.", "danger")
+                return redirect(url_for("suggest_substitutions"))
+        else:
+            # Backward compatibility with a single-absence suggestion form.
+            try:
+                absence_ids = [int(request.form[f"absence_id_{i}"])]
+            except (KeyError, TypeError, ValueError):
+                flash("A substitution requirement has no associated absence.", "danger")
+                return redirect(url_for("suggest_substitutions"))
+
+        if not absence_ids or not set(absence_ids).issubset(pending_ids):
+            flash("An absence association does not match this recording session.", "danger")
+            return redirect(url_for("suggest_substitutions"))
+
+        class_name = request.form.get(f"class_{i}", "").strip()
+        group_label = request.form.get(f"group_label_{i}", "").strip() or None
+        if not class_name:
+            flash("A substitution requirement is missing its class.", "danger")
+            return redirect(url_for("suggest_substitutions"))
+
+        requirement_key = (
+            period,
+            class_name.casefold(),
+            (group_label or "").casefold(),
+            tuple(sorted(absence_ids)),
         )
+        if requirement_key in seen_requirements:
+            flash(f"Duplicate requirement detected for {class_name}, Period {period}.", "danger")
+            return redirect(url_for("suggest_substitutions"))
+        seen_requirements.add(requirement_key)
 
-        period = int(
-            request.form[f"period_{i}"]
-        )
-
-        class_name = request.form[
-            f"class_{i}"
-        ]
-
-        teacher_value = request.form[
-            f"teacher_{i}"
-        ]
-
+        teacher_value = request.form.get(f"teacher_{i}", "NONE")
         manual_substitute_name = None
-
         duplicate_key = None
 
-
-        # Case 1:
-        # Substitute not available
         if teacher_value == "NONE":
-
             teacher_id = None
-
-            teacher_name = (
-                "Substitute Not Available"
-            )
-
-
-        # Case 2:
-        # Manual entry
+            teacher_name = "Substitute Not Available"
         elif teacher_value == "MANUAL":
-
             teacher_id = None
-
-            manual_substitute_name = request.form[
-                f"manual_teacher_{i}"
-            ].strip()
-
-
+            manual_substitute_name = request.form.get(f"manual_teacher_{i}", "").strip()
             if manual_substitute_name:
-
-                teacher_name = (
-                    manual_substitute_name
-                    +
-                    " (Manual Entry)"
-                )
-
-                # Normalize manual teacher name
-                normalized_teacher_name = (
-                    manual_substitute_name
-                    .strip()
-                    .casefold()
-                )
-
-                duplicate_key = (
-                    normalized_teacher_name,
-                    period
-                )
-
+                teacher_name = manual_substitute_name + " (Manual Entry)"
+                duplicate_key = (manual_substitute_name.casefold(), period)
             else:
-
-                teacher_name = (
-                    "Substitute Not Available"
-                )
-
-
-        # Case 3:
-        # Normal teacher
+                teacher_name = "Substitute Not Available"
         else:
-
-            teacher_id = int(
-                teacher_value
-            )
-
-            teacher_name = get_teacher_name(
-                teacher_id
-            )
-
-            # Normalize database teacher name
-            normalized_teacher_name = (
-                teacher_name
-                .strip()
-                .casefold()
-            )
-
-            duplicate_key = (
-                normalized_teacher_name,
-                period
-            )
-
-
-        # Check duplicate assignment
+            try:
+                teacher_id = int(teacher_value)
+            except (TypeError, ValueError):
+                flash("Invalid substitute selection.", "danger")
+                return redirect(url_for("suggest_substitutions"))
+            teacher_name = get_teacher_name(teacher_id)
+            if not teacher_name:
+                flash("The selected substitute no longer exists.", "danger")
+                return redirect(url_for("suggest_substitutions"))
+            duplicate_key = (teacher_name.strip().casefold(), period)
 
         if duplicate_key is not None:
-
             if duplicate_key in assigned_substitutes:
-
-                # Remove Manual Entry text
-                # from warning message
-                warning_teacher_name = (
-                    manual_substitute_name
-                    if manual_substitute_name
-                    else teacher_name
-                )
-
+                warning_name = manual_substitute_name or teacher_name
                 flash(
-
-                    f"{warning_teacher_name} is already "
-                    f"assigned to another class during "
-                    f"Period {period}. Please select a "
-                    f"different substitute.",
-
-                    "danger"
+                    f"{warning_name} is already assigned to another class during Period {period}. "
+                    "Please select a different substitute.",
+                    "danger",
                 )
+                return redirect(url_for("suggest_substitutions"))
+            assigned_substitutes.add(duplicate_key)
 
-                return redirect(
-                    url_for(
-                        "suggest_substitutions"
-                    )
-                )
-
-
-            assigned_substitutes.add(
-                duplicate_key
-            )
-
-
+        absent_teacher = request.form.get(f"absent_teacher_{i}", "").strip()
         preview_data.append({
-
-            "absence_id":
-            absence_id,
-
-            "period":
-            period,
-
-            "class_name":
-            class_name,
-
-            "teacher_id":
-            teacher_id,
-
-            "teacher_name":
-            teacher_name,
-
-            "manual_substitute_name":
-            manual_substitute_name,
-
-            "absent_teacher":
-            request.form[
-                f"absent_teacher_{i}"
-            ]
+            "absence_id": absence_ids[0],
+            "absence_ids": absence_ids,
+            "period": period,
+            "class_name": class_name,
+            "group_label": group_label,
+            "teacher_id": teacher_id,
+            "teacher_name": teacher_name,
+            "manual_substitute_name": manual_substitute_name,
+            "absent_teacher": absent_teacher,
         })
 
+    session["preview_substitutions"] = preview_data
+    return render_template("preview_substitutions.html", substitutions=preview_data)
 
-    session[
-        "preview_substitutions"
-    ] = preview_data
-
-
-    return render_template(
-
-        "preview_substitutions.html",
-
-        substitutions=preview_data
-    )
 
 @app.route("/finalize_substitutions",methods=["POST"])
 def finalize_substitutions():
@@ -1192,6 +1240,14 @@ def today_substitutions():
             )
         )
 
+    if session["role"] != "admin" and not session.get("staff_verified"):
+
+        return redirect(
+            url_for(
+                "staff_password"
+            )
+        )
+
     today = datetime.today().strftime(
         "%Y-%m-%d"
     )
@@ -1228,6 +1284,8 @@ def staff_password():
         password = request.form["password"]
 
         if password == get_staff_password():
+
+            session["staff_verified"] = True
 
             return redirect(
         url_for(
@@ -1498,9 +1556,8 @@ def substitutions_page():
         total_substitutions=total_substitutions
     )
 
-@app.route("/delete_absence/<int:absence_id>")
+@app.route("/delete_absence/<int:absence_id>", methods=["POST"])
 def delete_absence_page(absence_id):
-
     delete_absence(absence_id)
 
     flash(
@@ -1508,11 +1565,26 @@ def delete_absence_page(absence_id):
         "danger"
     )
 
-    return redirect(
-        url_for(
-            "absences_page"
-        )
-    )
+    return_to = request.form.get("return_to", "absences_page")
+    return_name = request.form.get("return_name", "").strip()
+    return_date = request.form.get("return_date", "").strip()
+
+    # Preserve the search state and remain on the page that initiated deletion.
+    filter_args = {}
+    if return_name:
+        filter_args["name"] = return_name
+    if return_date:
+        filter_args["date"] = return_date
+
+    if return_to == "previous_absences":
+        return redirect(url_for("previous_absences", **filter_args))
+
+    if return_to == "upcoming_absences":
+        return redirect(url_for("upcoming_absences", **filter_args))
+
+    # Keep the existing default behaviour for Today's Absences and any
+    # older forms that do not submit a return_to field.
+    return redirect(url_for("absences_page"))
 
 @app.route("/record_absence", methods=["GET", "POST"])
 def record_absence_page():
@@ -2510,7 +2582,7 @@ def edit_teacher_page(teacher_id):
         class_columns=class_columns
     )
 
-@app.route("/delete_teacher/<int:teacher_id>")
+@app.route("/delete_teacher/<int:teacher_id>", methods=["POST"])
 def delete_teacher_page(teacher_id):
 
     delete_teacher(teacher_id)
@@ -2550,4 +2622,4 @@ def teachers_page():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
