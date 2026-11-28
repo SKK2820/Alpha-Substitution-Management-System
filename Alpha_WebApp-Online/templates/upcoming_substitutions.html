@@ -460,6 +460,16 @@ onclick="history.back()">
 
                 <hr>
 
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% if messages %}
+                        {% for category, message in messages %}
+                            <div class="alert alert-{{ category }} alert-dismissible fade show substitution-flash" role="alert">
+                                {{ message }}
+                                <button type="button" class="btn-close" aria-label="Close" onclick="this.closest('.alert').remove()"></button>
+                            </div>
+                        {% endfor %}
+                    {% endif %}
+                {% endwith %}
 
                 <!-- =====================================
                      SEARCH SECTION
@@ -691,6 +701,7 @@ onclick="history.back()">
 
                                     </th>
 
+                                    <th>Action</th>
 
                                 </tr>
 
@@ -704,7 +715,15 @@ onclick="history.back()">
                                 {% for substitution in substitutions %}
 
 
-                                    <tr>
+                                    {% if substitution[4] is none or substitution[4] == "Substitute Not Available" %}
+
+                                        <tr class="table-danger">
+
+                                    {% else %}
+
+                                        <tr class="table-success">
+
+                                    {% endif %}
 
 
                                         <td>
@@ -738,7 +757,7 @@ onclick="history.back()">
                                         <td>
 
 
-                                            {% if substitution[4] == "Substitute Not Available" %}
+                                            {% if substitution[4] is none or substitution[4] == "Substitute Not Available" %}
 
 
                                                 <span
@@ -764,9 +783,50 @@ onclick="history.back()">
 
                                         </td>
 
+                                        <td>
+                                            {% if substitution[7] %}
+                                                <button type="button" class="btn btn-sm btn-outline-primary"
+                                                        onclick="toggleSubstitutionEdit('edit-row-{{ substitution[5] }}')">Edit</button>
+                                            {% else %}
+                                                <span class="text-muted">—</span>
+                                            {% endif %}
+                                        </td>
 
                                     </tr>
 
+                                    {% if substitution[7] %}
+                                    <tr id="edit-row-{{ substitution[5] }}" class="substitution-edit-row d-none">
+                                        <td colspan="6" class="bg-light">
+                                            <form method="POST" action="{{ url_for('update_substitution_teacher_route', substitution_id=substitution[5]) }}" class="row g-2 align-items-end">
+                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                <input type="hidden" name="return_to" value="upcoming">
+                                                <input type="hidden" name="return_teacher_name" value="{{ search_teacher }}">
+                                                <input type="hidden" name="return_date" value="{{ selected_date }}">
+                                                <div class="col-md-8">
+                                                    <label class="form-label mb-1" for="teacher-{{ substitution[5] }}">Select replacement teacher</label>
+                                                    <input
+                    type="text"
+                    class="form-control mb-2 teacher-search-input"
+                    data-target="teacher-{{ substitution[5] }}"
+                    placeholder="Type teacher name to filter..."
+                    autocomplete="off"
+                    aria-label="Search teachers for this substitution">
+                <div class="form-text teacher-search-feedback" aria-live="polite"></div>
+                <select class="form-select" name="teacher_id" id="teacher-{{ substitution[5] }}" required>
+                                                        <option value="">Choose a teacher...</option>
+                                                        {% for teacher in teachers %}
+                                                        <option value="{{ teacher[0] }}" {% if teacher[0] == substitution[6] %}selected{% endif %}>{{ teacher[1] }}</option>
+                                                        {% endfor %}
+                                                    </select>
+                                                </div>
+                                                <div class="col-md-auto">
+                                                    <button type="submit" class="btn btn-success">Save Changes</button>
+                                                    <button type="button" class="btn btn-secondary" onclick="toggleSubstitutionEdit('edit-row-{{ substitution[5] }}', true)">Cancel</button>
+                                                </div>
+                                            </form>
+                                        </td>
+                                    </tr>
+                                    {% endif %}
 
                                 {% endfor %}
 
@@ -829,6 +889,60 @@ onclick="history.back()">
 
     </footer>
 
+
+<script>
+// Searchable teacher dropdowns for each substitution edit row.
+document.querySelectorAll(".teacher-search-input").forEach(function(searchInput) {
+    const selectId = searchInput.dataset.target;
+    const teacherSelect = document.getElementById(selectId);
+    if (!teacherSelect) return;
+
+    const placeholderOption = teacherSelect.querySelector('option[value=""]');
+    const teacherOptions = Array.from(teacherSelect.options).filter(function(option) {
+        return option.value !== "";
+    });
+
+    searchInput.addEventListener("input", function() {
+        const query = this.value.trim().toLowerCase();
+
+        // Typing starts a new selection, so the previous value must not be
+        // submitted accidentally if the administrator does not choose a result.
+        if (query) teacherSelect.value = "";
+
+        let visibleCount = 0;
+        teacherOptions.forEach(function(option) {
+            const matches = option.textContent.trim().toLowerCase().includes(query);
+            option.hidden = !matches;
+            if (matches) visibleCount += 1;
+        });
+
+        if (placeholderOption) placeholderOption.hidden = false;
+
+        const feedback = searchInput.parentElement.querySelector(".teacher-search-feedback");
+        if (feedback) {
+            feedback.textContent = query && visibleCount === 0
+                ? "No matching teachers found."
+                : (query ? visibleCount + " matching teacher(s)." : "");
+        }
+    });
+});
+
+function toggleSubstitutionEdit(rowId, forceClose = false) {
+    document.querySelectorAll(".substitution-edit-row").forEach(function(row) {
+        if (row.id !== rowId || forceClose) row.classList.add("d-none");
+    });
+    if (!forceClose) {
+        const selectedRow = document.getElementById(rowId);
+        if (selectedRow) selectedRow.classList.toggle("d-none");
+    }
+}
+
+setTimeout(function() {
+    document.querySelectorAll(".substitution-flash").forEach(function(alert) {
+        alert.remove();
+    });
+}, 5000);
+</script>
 
 </body>
 
