@@ -6,7 +6,7 @@ from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
 from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session)
-from database import get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher
+from database import get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher
 from reportlab.platypus import (SimpleDocTemplate,Table,TableStyle,Paragraph,Spacer)
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -1499,7 +1499,9 @@ def upcoming_substitutions():
 
         selected_date=date,
 
-        total_substitutions=total_substitutions
+        total_substitutions=total_substitutions,
+
+        teachers=fetch_all_teachers()
     )
 
 @app.route("/substitutions")
@@ -1553,8 +1555,54 @@ def substitutions_page():
 
         selected_date=date,
 
-        total_substitutions=total_substitutions
+        total_substitutions=total_substitutions,
+
+        teachers=fetch_all_teachers()
     )
+
+@app.route("/update_substitution_teacher/<int:substitution_id>", methods=["POST"])
+def update_substitution_teacher_route(substitution_id):
+    """Update only the substitute teacher for a current/upcoming row."""
+    return_to = request.form.get("return_to", "today")
+    return_teacher_name = request.form.get("return_teacher_name", "").strip()
+    return_date = request.form.get("return_date", "").strip()
+
+    target_endpoint = "upcoming_substitutions" if return_to == "upcoming" else "substitutions_page"
+    filter_args = {}
+    if return_teacher_name:
+        filter_args["teacher_name"] = return_teacher_name
+    if return_date:
+        filter_args["date"] = return_date
+
+    try:
+        raw_teacher_id = request.form.get("teacher_id", "").strip()
+        teacher_id = int(raw_teacher_id)
+        status = save_substitution_teacher(substitution_id, teacher_id)
+    except (TypeError, ValueError):
+        status = "invalid_input"
+    except Exception:
+        app.logger.exception("Failed to update substitute for substitution %s", substitution_id)
+        status = "update_failed"
+
+    messages = {
+        "updated": ("Substitute teacher updated successfully!", "success"),
+        "unchanged": ("That teacher is already assigned to this substitution.", "info"),
+        "invalid_input": ("Please select a valid substitute teacher.", "danger"),
+        "not_found": ("The substitution record could not be found.", "danger"),
+        "invalid_period": ("The substitution has an invalid period.", "danger"),
+        "no_linked_absence": ("This substitution has no linked absence record and cannot be edited.", "danger"),
+        "inconsistent_absence_dates": ("The linked absences do not share one date and day. This substitution cannot be edited.", "danger"),
+        "past_substitution": ("Previous substitutions cannot be edited.", "danger"),
+        "teacher_not_found": ("The selected teacher could not be found.", "danger"),
+        "special_unavailable": ("The selected teacher is unavailable on that day.", "danger"),
+        "teacher_absent": ("The selected teacher is marked absent on that date and cannot be assigned.", "danger"),
+        "teacher_busy": ("The selected teacher is busy or already has a class during this period.", "danger"),
+        "already_assigned": ("The selected teacher is already assigned as a substitute for another class during this period.", "danger"),
+        "update_failed": ("The substitute could not be updated because of a database error. Please try again.", "danger"),
+    }
+    message, category = messages.get(status, ("The substitute could not be updated.", "danger"))
+    flash(message, category)
+    return redirect(url_for(target_endpoint, **filter_args))
 
 @app.route("/delete_absence/<int:absence_id>", methods=["POST"])
 def delete_absence_page(absence_id):
