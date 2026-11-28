@@ -1460,6 +1460,151 @@ def is_teacher_already_assigned(teacher_id, absence_date, period):
         c.close()
         conn.close()
 
+def update_substitution_teacher(substitution_id, teacher_id):
+    """Update one current/upcoming substitution after validating availability.
+
+    The actual date/day are resolved from the row's linked absences. The
+    substitution being edited is excluded from the already-assigned check.
+    Returns a status string for the Flask route.
+    """
+    try:
+        substitution_id = int(substitution_id)
+        teacher_id = int(teacher_id)
+    except (TypeError, ValueError):
+        return "invalid_input"
+
+    if substitution_id <= 0 or teacher_id <= 0:
+        return "invalid_input"
+
+    conn = connect_db()
+    c = conn.cursor()
+    try:
+        c.execute("""
+            SELECT id, substitute_teacher_id, period
+            FROM substitutions
+            WHERE id=%s
+            FOR UPDATE
+        """, (substitution_id,))
+        substitution = c.fetchone()
+        if substitution is None:
+            conn.rollback()
+            return "not_found"
+
+        current_teacher_id = substitution[1]
+        period = substitution[2]
+        if period is None or not 1 <= int(period) <= 9:
+            conn.rollback()
+            return "invalid_period"
+
+        c.execute(f"""
+            SELECT MIN(a.date), MIN(a.day),
+                   COUNT(DISTINCT a.date), COUNT(DISTINCT a.day)
+            FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+            JOIN absences a ON a.id = linked.absence_id
+            WHERE linked.substitution_id = %s
+        """, (substitution_id,))
+        date_row = c.fetchone()
+        if not date_row or date_row[0] is None or date_row[1] is None:
+            conn.rollback()
+            return "no_linked_absence"
+
+        absence_date, absence_day, date_count, day_count = date_row
+        if date_count != 1 or day_count != 1:
+            conn.rollback()
+            return "inconsistent_absence_dates"
+
+        # Do not allow the Today's page's date search to edit historical rows.
+        c.execute("SELECT (%s < CURDATE())", (absence_date,))
+        if c.fetchone()[0]:
+            conn.rollback()
+            return "past_substitution"
+
+        c.execute("SELECT name FROM teachers WHERE id=%s FOR UPDATE", (teacher_id,))
+        teacher_row = c.fetchone()
+        if teacher_row is None:
+            conn.rollback()
+            return "teacher_not_found"
+        teacher_name = teacher_row[0] or ""
+
+        # A no-op should not fail because the currently assigned teacher is
+        # already associated with this very substitution.
+        if current_teacher_id is not None and int(current_teacher_id) == teacher_id:
+            conn.rollback()
+            return "unchanged"
+
+        if is_teacher_unavailable_on_day(teacher_name, absence_day or ""):
+            conn.rollback()
+            return "special_unavailable"
+
+        c.execute("""
+            SELECT id
+            FROM absences
+            WHERE teacher_id=%s AND date=%s
+            LIMIT 1
+            FOR UPDATE
+        """, (teacher_id, absence_date))
+        if c.fetchone() is not None:
+            conn.rollback()
+            return "teacher_absent"
+
+        # Dynamic identifier is safe because period was constrained to 1..9.
+        period_column = f"period{int(period)}"
+        c.execute(f"""
+            SELECT {period_column}
+            FROM timetable
+            WHERE teacher_id=%s AND day=%s
+            FOR UPDATE
+        """, (teacher_id, absence_day))
+        timetable_row = c.fetchone()
+        if timetable_row is None or (timetable_row[0] or "").strip().casefold() != "free":
+            conn.rollback()
+            return "teacher_busy"
+
+        # Exclude this row; another assignment for the same teacher/date/period
+        # must block the save. FOR UPDATE makes this a current locking read.
+        c.execute(f"""
+            SELECT s.id
+            FROM substitutions s
+            WHERE s.period = %s
+              AND s.id <> %s
+              AND (
+                  s.substitute_teacher_id = %s
+                  OR (
+                      s.substitute_teacher_id IS NULL
+                      AND s.manual_substitute_name IS NOT NULL
+                      AND LOWER(TRIM(s.manual_substitute_name)) = LOWER(TRIM(%s))
+                  )
+              )
+              AND EXISTS (
+                  SELECT 1
+                  FROM ({_SUBSTITUTION_ABSENCE_MAP_SQL}) AS linked
+                  JOIN absences a ON a.id = linked.absence_id
+                  WHERE linked.substitution_id = s.id
+                    AND a.date = %s
+              )
+            LIMIT 1
+            FOR UPDATE
+        """, (period, substitution_id, teacher_id, teacher_name, absence_date))
+        if c.fetchone() is not None:
+            conn.rollback()
+            return "already_assigned"
+
+        c.execute("""
+            UPDATE substitutions
+            SET substitute_teacher_id=%s,
+                manual_substitute_name=NULL
+            WHERE id=%s
+        """, (teacher_id, substitution_id))
+        conn.commit()
+        return "updated"
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
+
+
 def is_teacher_free(
         teacher_id,
         day,
@@ -1538,7 +1683,10 @@ def search_today_substitutions_with_absent_teacher(teacher_name="", date=""):
                 WHEN substitute_teacher.name IS NOT NULL
                     THEN substitute_teacher.name
                 ELSE 'Substitute Not Available'
-            END AS substitute_name
+            END AS substitute_name,
+            s.id AS substitution_id,
+            s.substitute_teacher_id,
+            CASE WHEN absence_info.absence_date >= CURDATE() THEN 1 ELSE 0 END AS edit_allowed
         FROM substitutions s
         JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
           ON absence_info.substitution_id = s.id
@@ -2193,7 +2341,10 @@ def search_upcoming_substitutions(teacher_name="", date=""):
                     THEN s.manual_substitute_name
                 WHEN t.name IS NOT NULL THEN t.name
                 ELSE 'Substitute Not Available'
-            END AS substitute_name
+            END AS substitute_name,
+            s.id AS substitution_id,
+            s.substitute_teacher_id,
+            1 AS edit_allowed
         FROM substitutions s
         JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
           ON absence_info.substitution_id = s.id
@@ -2231,7 +2382,10 @@ def fetch_upcoming_substitutions():
                         THEN s.manual_substitute_name
                     WHEN t.name IS NOT NULL THEN t.name
                     ELSE 'Substitute Not Available'
-                END AS substitute_name
+                END AS substitute_name,
+            s.id AS substitution_id,
+            s.substitute_teacher_id,
+            1 AS edit_allowed
             FROM substitutions s
             JOIN ({_SUBSTITUTION_ABSENCE_SUMMARY_SQL}) AS absence_info
               ON absence_info.substitution_id = s.id
@@ -3140,3 +3294,4 @@ def generate_substitution_candidates(absence_ids):
     suggestions.sort(key=lambda item: item["period"])
     print(f"Total processing time: {time.perf_counter() - total_start:.4f} seconds")
     return suggestions
+
