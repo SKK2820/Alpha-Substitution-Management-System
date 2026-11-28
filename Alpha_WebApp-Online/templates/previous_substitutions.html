@@ -114,6 +114,49 @@ body {
         rgba(0, 0, 0, 0.20);
 }
 
+
+
+        /* =====================================
+           FOOTER
+        ===================================== */
+
+        footer {
+
+            width: 100%;
+
+            padding:
+            18px 10px;
+
+            text-align: center;
+
+            color:
+            #212529;
+
+            background:
+            rgba(
+                255,
+                255,
+                255,
+                0.30
+            );
+
+            backdrop-filter:
+            blur(5px);
+
+            border-top:
+            1px solid
+            rgba(
+                0,
+                0,
+                0,
+                0.15
+            );
+
+            font-size:
+            14px;
+
+        }
+
 </style>
 <title>Substitutions</title>
 
@@ -251,7 +294,7 @@ class="btn btn-success mb-3">
 
 {% for substitution in substitutions %}
 
-{% if substitution[4] == None %}
+{% if substitution[4] is none or substitution[4] == "Substitute Not Available" %}
 
 <tr class="table-danger">
 
@@ -288,9 +331,9 @@ class="btn btn-success mb-3">
 
 <td>
 
-{% if substitution[4] == None %}
+{% if substitution[4] is none or substitution[4] == "Substitute Not Available" %}
 
-Substitute Not Available
+<strong>Substitute Not Available</strong>
 
 {% else %}
 
@@ -335,9 +378,13 @@ alert.remove();
 </div>
 </div>
 </div>
-<footer class="bg-dark text-white text-center mt-5 py-3">
+<footer>
 
-© 2026 All Rights Reserved by S Karthikeyan
+    © 2026 Alpha Substitution Management System
+
+    <br>
+
+    All Rights Reserved by S Karthikeyan
 
 </footer>
 
