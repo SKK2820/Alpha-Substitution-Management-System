@@ -2495,29 +2495,33 @@ def record_absence(teacher_id, date, day, conn=None):
             conn.close()
 
 
-def get_teacher_name(teacher_id):
+def get_teacher_name(teacher_id, conn=None):
+    """Return a teacher's name, optionally using a caller-owned connection.
 
-    conn = connect_db()
+    When conn is supplied, this function closes only its cursor and leaves the
+    connection open for the caller. Existing callers need no changes.
+    """
+    owns_connection = conn is None
+    if owns_connection:
+        conn = connect_db()
+
     c = conn.cursor()
-
-    c.execute(
-        """
-        SELECT name
-
-        FROM teachers
-
-        WHERE id=%s
-        """,
-
-        (teacher_id,)
-    )
-
-    result = c.fetchone()
-
-    conn.close()
+    try:
+        c.execute(
+            """
+            SELECT name
+            FROM teachers
+            WHERE id=%s
+            """,
+            (teacher_id,)
+        )
+        result = c.fetchone()
+    finally:
+        c.close()
+        if owns_connection:
+            conn.close()
 
     if result:
-
         return result[0]
 
     return None
