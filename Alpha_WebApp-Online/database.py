@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import certifi
 import mysql.connector
@@ -125,8 +127,116 @@ def _database_config(include_database=True):
     return config
 
 
+# Request-scoped SQL instrumentation. It is inactive during normal requests and
+# only counts statements while track_database_queries() is in use.
+_DATABASE_QUERY_STATS = ContextVar("database_query_stats", default=None)
+
+
+@contextmanager
+def track_database_queries():
+    """Collect SQL/connection timings for the current request context."""
+    stats = {
+        "query_count": 0,
+        "execute_seconds": 0.0,
+        "fetch_seconds": 0.0,
+        "connection_count": 0,
+        "connection_seconds": 0.0,
+        "commit_count": 0,
+        "commit_seconds": 0.0,
+    }
+    token = _DATABASE_QUERY_STATS.set(stats)
+    try:
+        yield stats
+    finally:
+        _DATABASE_QUERY_STATS.reset(token)
+
+
+class _TrackedCursor:
+    """Transparent cursor proxy that counts SQL calls without logging SQL data."""
+
+    def __init__(self, cursor, stats):
+        self._cursor = cursor
+        self._stats = stats
+
+    def execute(self, *args, **kwargs):
+        self._stats["query_count"] += 1
+        started = time.perf_counter()
+        try:
+            return self._cursor.execute(*args, **kwargs)
+        finally:
+            self._stats["execute_seconds"] += time.perf_counter() - started
+
+    def executemany(self, *args, **kwargs):
+        self._stats["query_count"] += 1
+        started = time.perf_counter()
+        try:
+            return self._cursor.executemany(*args, **kwargs)
+        finally:
+            self._stats["execute_seconds"] += time.perf_counter() - started
+
+    def fetchone(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self._cursor.fetchone(*args, **kwargs)
+        finally:
+            self._stats["fetch_seconds"] += time.perf_counter() - started
+
+    def fetchall(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self._cursor.fetchall(*args, **kwargs)
+        finally:
+            self._stats["fetch_seconds"] += time.perf_counter() - started
+
+    def fetchmany(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self._cursor.fetchmany(*args, **kwargs)
+        finally:
+            self._stats["fetch_seconds"] += time.perf_counter() - started
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _TrackedConnection:
+    """Transparent connection proxy used only while SQL timing is enabled."""
+
+    def __init__(self, connection, stats):
+        self._connection = connection
+        self._stats = stats
+
+    def cursor(self, *args, **kwargs):
+        return _TrackedCursor(self._connection.cursor(*args, **kwargs), self._stats)
+
+    def commit(self, *args, **kwargs):
+        self._stats["commit_count"] += 1
+        started = time.perf_counter()
+        try:
+            return self._connection.commit(*args, **kwargs)
+        finally:
+            self._stats["commit_seconds"] += time.perf_counter() - started
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+def _active_database_query_count():
+    """Current request's SQL statement count, or zero when tracking is inactive."""
+    stats = _DATABASE_QUERY_STATS.get()
+    return stats["query_count"] if stats is not None else 0
+
+
 def connect_db():
-    return mysql.connector.connect(**_database_config())
+    stats = _DATABASE_QUERY_STATS.get()
+    if stats is None:
+        return mysql.connector.connect(**_database_config())
+
+    started = time.perf_counter()
+    connection = mysql.connector.connect(**_database_config())
+    stats["connection_count"] += 1
+    stats["connection_seconds"] += time.perf_counter() - started
+    return _TrackedConnection(connection, stats)
 
 
 def create_database():
@@ -3249,10 +3359,20 @@ def _build_grouped_substitution_requirements(absence_rows, cache):
 
 def generate_substitution_candidates(absence_ids):
     total_start = time.perf_counter()
+
+    normalization_start = time.perf_counter()
     normalized_absence_ids = list(dict.fromkeys(int(value) for value in (absence_ids or [])))
+    normalization_seconds = time.perf_counter() - normalization_start
     if not normalized_absence_ids:
+        print(
+            "[SUBSTITUTION_ENGINE] input_normalization=%.4fs | no_absence_ids=True | total=%.4fs"
+            % (normalization_seconds, time.perf_counter() - total_start),
+            flush=True,
+        )
         return []
 
+    absence_fetch_start = time.perf_counter()
+    absence_fetch_queries_before = _active_database_query_count()
     conn = connect_db()
     c = conn.cursor()
     try:
@@ -3267,9 +3387,16 @@ def generate_substitution_candidates(absence_ids):
         c.close()
         conn.close()
 
+    absence_fetch_seconds = time.perf_counter() - absence_fetch_start
+    absence_fetch_queries = _active_database_query_count() - absence_fetch_queries_before
     rows_by_id = {row[0]: row for row in fetched_rows}
     absence_rows = [rows_by_id[absence_id] for absence_id in normalized_absence_ids if absence_id in rows_by_id]
     if not absence_rows:
+        print(
+            "[SUBSTITUTION_ENGINE] input_normalization=%.4fs | absence_fetch=%.4fs (%d SQL) | no_matching_absences=True | total=%.4fs"
+            % (normalization_seconds, absence_fetch_seconds, absence_fetch_queries, time.perf_counter() - total_start),
+            flush=True,
+        )
         return []
 
     # The recording form normally submits one date. Group by date/day as a
@@ -3279,15 +3406,31 @@ def generate_substitution_candidates(absence_ids):
         date_groups.setdefault((row[2], row[3]), []).append(row)
 
     suggestions = []
+    cache_loading_seconds = 0.0
+    cache_loading_queries = 0
+    requirement_build_seconds = 0.0
+    candidate_evaluation_seconds = 0.0
     for (absence_date, day), grouped_rows in date_groups.items():
         cache_start = time.perf_counter()
+        cache_queries_before = _active_database_query_count()
         cache = load_substitution_cache(absence_date, day)
-        print(f"Cache loading: {time.perf_counter() - cache_start:.4f} seconds")
+        cache_elapsed = time.perf_counter() - cache_start
+        cache_queries = _active_database_query_count() - cache_queries_before
+        cache_loading_seconds += cache_elapsed
+        cache_loading_queries += cache_queries
+        print(
+            "[SUBSTITUTION_ENGINE] load_substitution_cache=%.4fs (%d SQL)"
+            % (cache_elapsed, cache_queries),
+            flush=True,
+        )
 
+        requirement_start = time.perf_counter()
         requirements = _build_grouped_substitution_requirements(grouped_rows, cache)
+        requirement_build_seconds += time.perf_counter() - requirement_start
         teacher_ids = cache["teacher_ids"]
         representative_absent_teacher_id = grouped_rows[0][1]
 
+        candidate_phase_start = time.perf_counter()
         for requirement in requirements:
             period = requirement["period"]
             substitution_class = {
@@ -3358,7 +3501,29 @@ def generate_substitution_candidates(absence_ids):
             }
             suggestions.append(suggestion)
 
+        candidate_evaluation_seconds += time.perf_counter() - candidate_phase_start
+
+    sort_start = time.perf_counter()
     suggestions.sort(key=lambda item: item["period"])
-    print(f"Total processing time: {time.perf_counter() - total_start:.4f} seconds")
+    sorting_seconds = time.perf_counter() - sort_start
+    total_seconds = time.perf_counter() - total_start
+    print(
+        "[SUBSTITUTION_ENGINE] input_normalization=%.4fs | absence_fetch=%.4fs (%d SQL) | "
+        "cache_loading=%.4fs (%d SQL) | requirement_build=%.4fs | candidate_evaluation=%.4fs | "
+        "final_sort=%.4fs | total=%.4fs | suggestions=%d"
+        % (
+            normalization_seconds,
+            absence_fetch_seconds,
+            absence_fetch_queries,
+            cache_loading_seconds,
+            cache_loading_queries,
+            requirement_build_seconds,
+            candidate_evaluation_seconds,
+            sorting_seconds,
+            total_seconds,
+            len(suggestions),
+        ),
+        flush=True,
+    )
     return suggestions
 
