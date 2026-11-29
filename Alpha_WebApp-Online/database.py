@@ -1,3 +1,5 @@
+import hmac
+import logging
 import os
 import re
 import time
@@ -5,6 +7,7 @@ import time
 import certifi
 import mysql.connector
 from dotenv import load_dotenv
+from werkzeug.security import check_password_hash, generate_password_hash
 
 # Load .env during local development. Render supplies the same values
 # through its Environment Variables dashboard, so no .env file is needed there.
@@ -530,30 +533,56 @@ def get_all_classes():
 
     return classes
 
+# ----------------------------------------------------------------
+# PASSWORD HASHING
+# New and changed passwords are stored as salted PBKDF2 hashes.
+# Passwords saved before hashing existed (plain text) still work and are
+# upgraded to a hash automatically after the next successful login.
+# ----------------------------------------------------------------
+_HASH_PREFIXES = ("pbkdf2:", "scrypt:")
+_log = logging.getLogger(__name__)
+
+
+def hash_password(password):
+    return generate_password_hash(password, method="pbkdf2:sha256")
+
+
+def verify_password(stored, supplied):
+    """Return (is_valid, needs_upgrade).
+
+    needs_upgrade is True when `stored` is a legacy plain-text value that
+    matched; the caller should then re-save it as a hash.
+    """
+    if not stored or supplied is None:
+        return False, False
+
+    if str(stored).startswith(_HASH_PREFIXES):
+        return check_password_hash(stored, supplied), False
+
+    legacy_ok = hmac.compare_digest(
+        str(stored).encode("utf-8"),
+        str(supplied).encode("utf-8")
+    )
+    return legacy_ok, legacy_ok
+
+
 def update_user_password(
         user_id,
         new_password):
-
     conn = connect_db()
     c = conn.cursor()
-
     c.execute(
         """
         UPDATE users
-
         SET password=%s
-
         WHERE id=%s
         """,
-
         (
-            new_password,
+            hash_password(new_password),
             user_id
         )
     )
-
     conn.commit()
-
     conn.close()
 
 def add_teacher_classes(
@@ -673,49 +702,35 @@ def get_all_absences_report():
     return records
 
 def update_admin_password(new_password):
-
     conn = connect_db()
     c = conn.cursor()
-
     c.execute(
         """
         UPDATE users
-
         SET password=%s
-
         WHERE username='admin'
         """,
-
         (
-            new_password,
+            hash_password(new_password),
         )
     )
-
     conn.commit()
-
     conn.close()
 
 def update_staff_password(new_password):
-
     conn = connect_db()
     c = conn.cursor()
-
     c.execute(
         """
         UPDATE settings
-
         SET staff_password=%s
-
         WHERE id=1
         """,
-
         (
-            new_password,
+            hash_password(new_password),
         )
     )
-
     conn.commit()
-
     conn.close()
 
 def get_staff_password():
@@ -740,44 +755,96 @@ def get_staff_password():
     return password
 
 
+def verify_staff_password(supplied):
+    """True if `supplied` is the staff password (hashed or legacy plain text)."""
+    conn = connect_db()
+    c = conn.cursor()
+    try:
+        c.execute(
+            """
+            SELECT staff_password
+            FROM settings
+            WHERE id=1
+            """
+        )
+        row = c.fetchone()
+        if row is None:
+            return False
+
+        valid, needs_upgrade = verify_password(row[0], supplied)
+
+        if valid and needs_upgrade:
+            try:
+                c.execute(
+                    """
+                    UPDATE settings
+                    SET staff_password=%s
+                    WHERE id=1
+                    """,
+                    (hash_password(supplied),)
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                _log.exception("Could not upgrade the staff password to a hash")
+
+        return valid
+    finally:
+        conn.close()
+
+
 def login_user(
         username,
         password):
-
     conn = connect_db()
     c = conn.cursor()
-
-    c.execute(
-        """
-        SELECT
-
-        id,
-        username,
-        role,
-        teacher_id
-
-        FROM users
-
-        WHERE
-
-        username=%s
-
-        AND
-
-        password=%s
-        """,
-
-        (
+    try:
+        c.execute(
+            """
+            SELECT
+            id,
             username,
+            role,
+            teacher_id,
             password
+            FROM users
+            WHERE
+            username=%s
+            """,
+            (
+                username,
+            )
         )
-    )
+        row = c.fetchone()
 
-    user = c.fetchone()
+        if row is None:
+            return None
 
-    conn.close()
+        valid, needs_upgrade = verify_password(row[4], password)
 
-    return user
+        if not valid:
+            return None
+
+        if needs_upgrade:
+            # Never let a failed upgrade (e.g. column not widened yet)
+            # block a correct login.
+            try:
+                c.execute(
+                    """
+                    UPDATE users
+                    SET password=%s
+                    WHERE id=%s
+                    """,
+                    (hash_password(password), row[0])
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                _log.exception("Could not upgrade password hash for user id %s", row[0])
+
+        return tuple(row[:4])
+    finally:
+        conn.close()
 
 def get_teacher_details(teacher_id):
 
@@ -1615,7 +1682,7 @@ def is_teacher_free(
 
     c.execute(
         f"""
-        SELECT period{period}
+        SELECT period{int(period)}
         FROM timetable
 
         WHERE teacher_id=%s
@@ -2547,7 +2614,7 @@ def add_teacher(
                 f"Teacher '{name}' already exists in the system."
             )
 
-        password = "teacher123"
+        password = hash_password("teacher@123")
         role = "teacher"
 
         # Create user account
