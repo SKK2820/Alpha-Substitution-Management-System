@@ -141,6 +141,8 @@ def track_database_queries():
         "fetch_seconds": 0.0,
         "connection_count": 0,
         "connection_seconds": 0.0,
+        "close_count": 0,
+        "close_seconds": 0.0,
         "commit_count": 0,
         "commit_seconds": 0.0,
     }
@@ -217,6 +219,14 @@ class _TrackedConnection:
         finally:
             self._stats["commit_seconds"] += time.perf_counter() - started
 
+    def close(self, *args, **kwargs):
+        self._stats["close_count"] += 1
+        started = time.perf_counter()
+        try:
+            return self._connection.close(*args, **kwargs)
+        finally:
+            self._stats["close_seconds"] += time.perf_counter() - started
+
     def __getattr__(self, name):
         return getattr(self._connection, name)
 
@@ -261,8 +271,11 @@ def initialize_database():
     conn = connect_db()
     conn.close()
 
-def load_substitution_cache(absence_date, day):
-    conn = connect_db()
+def load_substitution_cache(absence_date, day, conn=None):
+    """Load the substitution cache, optionally on a caller-owned connection."""
+    owns_connection = conn is None
+    if owns_connection:
+        conn = connect_db()
     c = conn.cursor()
 
     try:
@@ -326,7 +339,8 @@ def load_substitution_cache(absence_date, day):
         return cache
     finally:
         c.close()
-        conn.close()
+        if owns_connection:
+            conn.close()
 
 
 def is_teacher_unavailable_on_day(
@@ -1815,34 +1829,36 @@ def is_teacher_free(
         value[0] == "Free"
     )
 
-def absence_exists(
-        teacher_id,
-        date):
+def absence_exists(teacher_id, date, conn=None):
+    """Return whether an absence exists, optionally using a caller-owned connection."""
+    owns_connection = conn is None
+    if owns_connection:
+        conn = connect_db()
 
-    conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(
+            """
+            SELECT id
 
-    c.execute(
-        """
-        SELECT id
+            FROM absences
 
-        FROM absences
-
-        WHERE teacher_id=%s
-        AND date=%s
-        """,
-
-        (
-            teacher_id,
-            date
+            WHERE teacher_id=%s
+            AND date=%s
+            """,
+            (
+                teacher_id,
+                date
+            )
         )
-    )
 
-    absence = c.fetchone()
+        absence = c.fetchone()
+        return absence is not None
+    finally:
+        c.close()
+        if owns_connection:
+            conn.close()
 
-    conn.close()
-
-    return absence is not None
 
 def search_today_substitutions_with_absent_teacher(teacher_name="", date=""):
     conn = connect_db()
@@ -1890,31 +1906,32 @@ def search_today_substitutions_with_absent_teacher(teacher_name="", date=""):
         conn.close()
 
 
-def get_teacher_id(name):
+def get_teacher_id(name, conn=None):
+    """Look up a teacher ID, optionally using a caller-owned connection."""
+    owns_connection = conn is None
+    if owns_connection:
+        conn = connect_db()
 
-    conn = connect_db()
     c = conn.cursor()
+    try:
+        c.execute(
+            """
+            SELECT id
+            FROM teachers
+            WHERE name=%s
+            """,
+            (name,)
+        )
 
-    c.execute(
-        """
-        SELECT id
-        FROM teachers
-        WHERE name=%s
-        """,
+        teacher = c.fetchone()
+        if teacher is None:
+            return None
+        return teacher[0]
+    finally:
+        c.close()
+        if owns_connection:
+            conn.close()
 
-        (name,)
-    )
-
-    teacher = c.fetchone()
-
-    c.close()
-    conn.close()
-
-    if teacher is None:
-
-        return None
-
-    return teacher[0]
 
 def delete_absence(absence_id):
     conn = connect_db()
@@ -2444,38 +2461,39 @@ def search_substitutions(teacher_name="", date=""):
         conn.close()
 
 
-def record_absence(
-        teacher_id,
-        date,
-        day):
+def record_absence(teacher_id, date, day, conn=None):
+    """Insert an absence and return its ID; caller-owned connections stay open."""
+    owns_connection = conn is None
+    if owns_connection:
+        conn = connect_db()
 
-    conn = connect_db()
     c = conn.cursor()
-
-    c.execute(
-        """
-        INSERT INTO absences(
-        teacher_id,
-        date,
-        day)
-
-        VALUES(%s,%s,%s)
-        """,
-
-        (
+    try:
+        c.execute(
+            """
+            INSERT INTO absences(
             teacher_id,
             date,
-            day
+            day)
+
+            VALUES(%s,%s,%s)
+            """,
+            (
+                teacher_id,
+                date,
+                day
+            )
         )
-    )
 
-    absence_id = c.lastrowid
+        absence_id = c.lastrowid
+        # Keep one commit per inserted absence, as in the original implementation.
+        conn.commit()
+        return absence_id
+    finally:
+        c.close()
+        if owns_connection:
+            conn.close()
 
-    conn.commit()
-
-    conn.close()
-
-    return absence_id
 
 def get_teacher_name(teacher_id):
 
@@ -3357,7 +3375,7 @@ def _build_grouped_substitution_requirements(absence_rows, cache):
     return independent
 
 
-def generate_substitution_candidates(absence_ids):
+def generate_substitution_candidates(absence_ids, conn=None):
     total_start = time.perf_counter()
 
     normalization_start = time.perf_counter()
@@ -3373,8 +3391,9 @@ def generate_substitution_candidates(absence_ids):
 
     absence_fetch_start = time.perf_counter()
     absence_fetch_queries_before = _active_database_query_count()
-    conn = connect_db()
-    c = conn.cursor()
+    owns_absence_connection = conn is None
+    absence_connection = connect_db() if owns_absence_connection else conn
+    c = absence_connection.cursor()
     try:
         placeholders = ",".join(["%s"] * len(normalized_absence_ids))
         c.execute(f"""
@@ -3385,7 +3404,8 @@ def generate_substitution_candidates(absence_ids):
         fetched_rows = c.fetchall()
     finally:
         c.close()
-        conn.close()
+        if owns_absence_connection:
+            absence_connection.close()
 
     absence_fetch_seconds = time.perf_counter() - absence_fetch_start
     absence_fetch_queries = _active_database_query_count() - absence_fetch_queries_before
@@ -3413,7 +3433,11 @@ def generate_substitution_candidates(absence_ids):
     for (absence_date, day), grouped_rows in date_groups.items():
         cache_start = time.perf_counter()
         cache_queries_before = _active_database_query_count()
-        cache = load_substitution_cache(absence_date, day)
+        cache = (
+            load_substitution_cache(absence_date, day, conn=conn)
+            if conn is not None
+            else load_substitution_cache(absence_date, day)
+        )
         cache_elapsed = time.perf_counter() - cache_start
         cache_queries = _active_database_query_count() - cache_queries_before
         cache_loading_seconds += cache_elapsed
