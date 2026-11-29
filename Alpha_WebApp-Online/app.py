@@ -2,11 +2,12 @@ import hmac
 import math
 import os
 import secrets
+import time
 from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
 from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session)
-from database import get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher
+from database import get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
 from reportlab.platypus import (SimpleDocTemplate,Table,TableStyle,Paragraph,Spacer)
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -195,24 +196,125 @@ def home():
         stats["unavailable_today"]
     )
 
+def _print_substitution_db_stats(label, stats):
+    print(
+        "[ALPHA_PERF] %s DB: connections=%d (%.4fs) | SQL execute/executemany calls=%d (%.4fs) | fetch=%.4fs | commits=%d (%.4fs)"
+        % (
+            label,
+            stats.get("connection_count", 0),
+            stats.get("connection_seconds", 0.0),
+            stats.get("query_count", 0),
+            stats.get("execute_seconds", 0.0),
+            stats.get("fetch_seconds", 0.0),
+            stats.get("commit_count", 0),
+            stats.get("commit_seconds", 0.0),
+        ),
+        flush=True,
+    )
+
+
+def _log_substitution_performance(trace, suggestion_stats, generation_seconds,
+                                  template_seconds, suggestion_request_seconds,
+                                  end_to_end_seconds):
+    print("\n" + "=" * 88, flush=True)
+    trace_id = trace.get("trace_id", "direct") if trace else "direct"
+    print("[ALPHA_PERF] SUBSTITUTION GENERATION | trace=%s" % trace_id, flush=True)
+
+    if trace:
+        print("[ALPHA_PERF] RECORD ABSENCE POST", flush=True)
+        print(
+            "[ALPHA_PERF] selected_teachers=%d | absences_inserted=%d | duplicate_absences=%d"
+            % (
+                trace.get("selected_teacher_count", 0),
+                trace.get("inserted_absence_count", 0),
+                trace.get("duplicate_count", 0),
+            ),
+            flush=True,
+        )
+        print(
+            "[ALPHA_PERF] input/date preparation=%.4fs | get_teacher_id=%.4fs (%d calls, %d SQL) | "
+            "absence_exists=%.4fs (%d calls, %d SQL) | record_absence=%.4fs (%d calls, %d SQL) | "
+            "session/flash/redirect preparation=%.4fs | POST total=%.4fs"
+            % (
+                trace.get("input_preparation_seconds", 0.0),
+                trace.get("teacher_lookup_seconds", 0.0),
+                trace.get("teacher_lookup_calls", 0),
+                trace.get("teacher_lookup_queries", 0),
+                trace.get("duplicate_check_seconds", 0.0),
+                trace.get("duplicate_check_calls", 0),
+                trace.get("duplicate_check_queries", 0),
+                trace.get("absence_insert_seconds", 0.0),
+                trace.get("absence_insert_calls", 0),
+                trace.get("absence_insert_queries", 0),
+                trace.get("post_bookkeeping_seconds", 0.0),
+                trace.get("post_total_seconds", 0.0),
+            ),
+            flush=True,
+        )
+        _print_substitution_db_stats("Record Absence POST", trace.get("db_stats", {}))
+
+    print("[ALPHA_PERF] SUGGESTIONS PAGE GET", flush=True)
+    print(
+        "[ALPHA_PERF] generate_substitution_candidates=%.4fs | template_render=%.4fs | "
+        "suggestions_request_total=%.4fs"
+        % (generation_seconds, template_seconds, suggestion_request_seconds),
+        flush=True,
+    )
+    _print_substitution_db_stats("Suggestions GET", suggestion_stats)
+
+    if trace:
+        post_db = trace.get("db_stats", {})
+        total_queries = post_db.get("query_count", 0) + suggestion_stats.get("query_count", 0)
+        total_connections = post_db.get("connection_count", 0) + suggestion_stats.get("connection_count", 0)
+        print(
+            "[ALPHA_PERF] FLOW TOTAL: end_to_end_record_absence_to_suggestions=%.4fs | "
+            "total_SQL_execute/executemany_calls=%d | total_DB_connections=%d"
+            % (end_to_end_seconds, total_queries, total_connections),
+            flush=True,
+        )
+    else:
+        print(
+            "[ALPHA_PERF] No matching Record Absence POST trace was found in this session; "
+            "showing this suggestions request only.",
+            flush=True,
+        )
+
+    print("=" * 88 + "\n", flush=True)
+
+
 @app.route("/suggest_substitutions")
 def suggest_substitutions():
+    suggestion_request_start = time.perf_counter()
+    trace = session.pop("_substitution_perf_trace", None)
+    absence_ids = session.get("pending_absence_ids", [])
 
-    absence_ids = session.get(
-        "pending_absence_ids",
-        []
-    )
+    with track_database_queries() as suggestion_db_stats:
+        generation_start = time.perf_counter()
+        suggestions = generate_substitution_candidates(absence_ids)
+        generation_seconds = time.perf_counter() - generation_start
 
-    suggestions = generate_substitution_candidates(
-        absence_ids
-    )
-
-    return render_template(
-
+    template_start = time.perf_counter()
+    rendered_page = render_template(
         "suggest_substitutions.html",
-
         suggestions=suggestions,
     )
+    template_seconds = time.perf_counter() - template_start
+    suggestion_request_seconds = time.perf_counter() - suggestion_request_start
+
+    end_to_end_seconds = None
+    if trace:
+        # time.time() is used across the POST -> redirect -> GET request boundary.
+        end_to_end_seconds = max(0.0, time.time() - trace.get("started_at_epoch", time.time()))
+
+    _log_substitution_performance(
+        trace,
+        dict(suggestion_db_stats),
+        generation_seconds,
+        template_seconds,
+        suggestion_request_seconds,
+        end_to_end_seconds,
+    )
+    return rendered_page
 
 @app.route(
     "/preview_substitutions",
@@ -1640,116 +1742,117 @@ def delete_absence_page(absence_id):
 def record_absence_page():
 
     if request.method == "POST":
+        post_started_at_epoch = time.time()
+        post_start = time.perf_counter()
+        trace_id = secrets.token_hex(4)
 
-        date = request.form["date"]
+        teacher_lookup_seconds = 0.0
+        duplicate_check_seconds = 0.0
+        absence_insert_seconds = 0.0
+        teacher_lookup_calls = 0
+        duplicate_check_calls = 0
+        absence_insert_calls = 0
+        teacher_lookup_queries = 0
+        duplicate_check_queries = 0
+        absence_insert_queries = 0
 
-        day = datetime.strptime(
-            date,
-            "%Y-%m-%d"
-        ).strftime(
-            "%A"
-        )
-
-        teacher_names = request.form.getlist(
-            "teachers"
-        )
-
-        if not teacher_names:
-
-            flash(
-                "Please select at least one teacher!",
-                "danger"
-            )
-
-            return redirect(
-                url_for(
-                    "record_absence_page"
-                )
-            )
-
-        absence_ids = []
-
-        duplicates = 0
-
-        for teacher_name in teacher_names:
-
-            teacher_id = get_teacher_id(
-                teacher_name
-            )
-
-            if teacher_id is None:
-                flash(f"Teacher '{teacher_name}' not found in the system.", "danger")
-                continue
-
-            if absence_exists(
-                    teacher_id,
-                    date):
-
-                duplicates += 1
-
-                continue
-
-            absence_id = record_absence(
-                teacher_id,
+        with track_database_queries() as post_db_stats:
+            preparation_start = time.perf_counter()
+            date = request.form["date"]
+            day = datetime.strptime(
                 date,
-                day
+                "%Y-%m-%d"
+            ).strftime(
+                "%A"
             )
+            teacher_names = request.form.getlist("teachers")
+            input_preparation_seconds = time.perf_counter() - preparation_start
 
-            absence_ids.append(
-                absence_id
-            )
-
-        # NEW:
-        # Store absence IDs temporarily
-        # for the suggestion page
-        session["pending_absence_ids"] = absence_ids
-
-        if absence_ids:
-
-            count = len(
-                absence_ids
-            )
-
-            if count == 1:
-
+            if not teacher_names:
                 flash(
-                    "1 absence recorded successfully!",
-                    "success"
+                    "Please select at least one teacher!",
+                    "danger"
                 )
+                return redirect(url_for("record_absence_page"))
 
-            else:
+            absence_ids = []
+            duplicates = 0
 
-                flash(
-                    f"{count} absences recorded successfully!",
-                    "success"
-                )
+            for teacher_name in teacher_names:
+                query_count_before = post_db_stats["query_count"]
+                function_start = time.perf_counter()
+                teacher_id = get_teacher_id(teacher_name)
+                teacher_lookup_seconds += time.perf_counter() - function_start
+                teacher_lookup_calls += 1
+                teacher_lookup_queries += post_db_stats["query_count"] - query_count_before
 
-        if duplicates:
+                if teacher_id is None:
+                    flash(f"Teacher '{teacher_name}' not found in the system.", "danger")
+                    continue
 
-            if duplicates == 1:
+                query_count_before = post_db_stats["query_count"]
+                function_start = time.perf_counter()
+                already_absent = absence_exists(teacher_id, date)
+                duplicate_check_seconds += time.perf_counter() - function_start
+                duplicate_check_calls += 1
+                duplicate_check_queries += post_db_stats["query_count"] - query_count_before
 
-                flash(
-                    "1 teacher was already marked absent.",
-                    "warning"
-                )
+                if already_absent:
+                    duplicates += 1
+                    continue
 
-            else:
+                query_count_before = post_db_stats["query_count"]
+                function_start = time.perf_counter()
+                absence_id = record_absence(teacher_id, date, day)
+                absence_insert_seconds += time.perf_counter() - function_start
+                absence_insert_calls += 1
+                absence_insert_queries += post_db_stats["query_count"] - query_count_before
+                absence_ids.append(absence_id)
 
-                flash(
-                    f"{duplicates} teachers were already marked absent.",
-                    "warning"
-                )
+            bookkeeping_start = time.perf_counter()
+            # Preserve the existing session hand-off to the suggestions page.
+            session["pending_absence_ids"] = absence_ids
 
-        # NEW:
-        # Go to suggestion page
-        return redirect(
-            url_for(
-                "suggest_substitutions"
-            )
-        )
+            if absence_ids:
+                count = len(absence_ids)
+                if count == 1:
+                    flash("1 absence recorded successfully!", "success")
+                else:
+                    flash(f"{count} absences recorded successfully!", "success")
+
+            if duplicates:
+                if duplicates == 1:
+                    flash("1 teacher was already marked absent.", "warning")
+                else:
+                    flash(f"{duplicates} teachers were already marked absent.", "warning")
+
+            post_bookkeeping_seconds = time.perf_counter() - bookkeeping_start
+
+        post_total_seconds = time.perf_counter() - post_start
+        session["_substitution_perf_trace"] = {
+            "trace_id": trace_id,
+            "started_at_epoch": post_started_at_epoch,
+            "selected_teacher_count": len(teacher_names),
+            "inserted_absence_count": len(absence_ids),
+            "duplicate_count": duplicates,
+            "input_preparation_seconds": input_preparation_seconds,
+            "teacher_lookup_seconds": teacher_lookup_seconds,
+            "teacher_lookup_calls": teacher_lookup_calls,
+            "teacher_lookup_queries": teacher_lookup_queries,
+            "duplicate_check_seconds": duplicate_check_seconds,
+            "duplicate_check_calls": duplicate_check_calls,
+            "duplicate_check_queries": duplicate_check_queries,
+            "absence_insert_seconds": absence_insert_seconds,
+            "absence_insert_calls": absence_insert_calls,
+            "absence_insert_queries": absence_insert_queries,
+            "post_bookkeeping_seconds": post_bookkeeping_seconds,
+            "post_total_seconds": post_total_seconds,
+            "db_stats": dict(post_db_stats),
+        }
+
+        return redirect(url_for("suggest_substitutions"))
 
     teachers = get_teacher_names()
-
     return render_template(
         "record_absence.html",
         teachers=teachers
