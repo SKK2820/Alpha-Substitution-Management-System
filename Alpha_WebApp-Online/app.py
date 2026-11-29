@@ -335,6 +335,12 @@ def suggest_substitutions():
     "/preview_substitutions",
     methods=["POST"])
 def preview_substitutions():
+    preview_started = time.perf_counter()
+    preview_conn = None
+    teacher_lookup_calls = 0
+    teacher_lookup_seconds = 0.0
+    template_seconds = 0.0
+    outcome = "success"
     try:
         count = int(request.form.get("count", "0"))
     except (TypeError, ValueError):
@@ -345,111 +351,160 @@ def preview_substitutions():
         flash("Invalid number of substitution requirements.", "danger")
         return redirect(url_for("suggest_substitutions"))
 
-    pending_ids = {int(value) for value in session.get("pending_absence_ids", [])}
-    preview_data = []
-    assigned_substitutes = set()
-    seen_requirements = set()
-
-    for i in range(1, count + 1):
+    with track_database_queries() as preview_db_stats:
         try:
-            period = int(request.form[f"period_{i}"])
-        except (KeyError, TypeError, ValueError):
-            flash("A substitution requirement has an invalid period.", "danger")
-            return redirect(url_for("suggest_substitutions"))
+            pending_ids = {int(value) for value in session.get("pending_absence_ids", [])}
+            preview_data = []
+            assigned_substitutes = set()
+            seen_requirements = set()
 
-        if period < 1 or period > 9:
-            flash("A substitution requirement has an invalid period.", "danger")
-            return redirect(url_for("suggest_substitutions"))
+            for i in range(1, count + 1):
+                try:
+                    period = int(request.form[f"period_{i}"])
+                except (KeyError, TypeError, ValueError):
+                    flash("A substitution requirement has an invalid period.", "danger")
+                    return redirect(url_for("suggest_substitutions"))
 
-        raw_ids = request.form.get(f"absence_ids_{i}", "").strip()
-        if raw_ids:
-            try:
-                absence_ids = list(dict.fromkeys(int(value.strip()) for value in raw_ids.split(",") if value.strip()))
-            except ValueError:
-                flash("An absence association is invalid. Please regenerate the suggestions.", "danger")
-                return redirect(url_for("suggest_substitutions"))
-        else:
-            # Backward compatibility with a single-absence suggestion form.
-            try:
-                absence_ids = [int(request.form[f"absence_id_{i}"])]
-            except (KeyError, TypeError, ValueError):
-                flash("A substitution requirement has no associated absence.", "danger")
-                return redirect(url_for("suggest_substitutions"))
+                if period < 1 or period > 9:
+                    flash("A substitution requirement has an invalid period.", "danger")
+                    return redirect(url_for("suggest_substitutions"))
 
-        if not absence_ids or not set(absence_ids).issubset(pending_ids):
-            flash("An absence association does not match this recording session.", "danger")
-            return redirect(url_for("suggest_substitutions"))
+                raw_ids = request.form.get(f"absence_ids_{i}", "").strip()
+                if raw_ids:
+                    try:
+                        absence_ids = list(dict.fromkeys(int(value.strip()) for value in raw_ids.split(",") if value.strip()))
+                    except ValueError:
+                        flash("An absence association is invalid. Please regenerate the suggestions.", "danger")
+                        return redirect(url_for("suggest_substitutions"))
+                else:
+                    # Backward compatibility with a single-absence suggestion form.
+                    try:
+                        absence_ids = [int(request.form[f"absence_id_{i}"])]
+                    except (KeyError, TypeError, ValueError):
+                        flash("A substitution requirement has no associated absence.", "danger")
+                        return redirect(url_for("suggest_substitutions"))
 
-        class_name = request.form.get(f"class_{i}", "").strip()
-        group_label = request.form.get(f"group_label_{i}", "").strip() or None
-        if not class_name:
-            flash("A substitution requirement is missing its class.", "danger")
-            return redirect(url_for("suggest_substitutions"))
+                if not absence_ids or not set(absence_ids).issubset(pending_ids):
+                    flash("An absence association does not match this recording session.", "danger")
+                    return redirect(url_for("suggest_substitutions"))
 
-        requirement_key = (
-            period,
-            class_name.casefold(),
-            (group_label or "").casefold(),
-            tuple(sorted(absence_ids)),
-        )
-        if requirement_key in seen_requirements:
-            flash(f"Duplicate requirement detected for {class_name}, Period {period}.", "danger")
-            return redirect(url_for("suggest_substitutions"))
-        seen_requirements.add(requirement_key)
+                class_name = request.form.get(f"class_{i}", "").strip()
+                group_label = request.form.get(f"group_label_{i}", "").strip() or None
+                if not class_name:
+                    flash("A substitution requirement is missing its class.", "danger")
+                    return redirect(url_for("suggest_substitutions"))
 
-        teacher_value = request.form.get(f"teacher_{i}", "NONE")
-        manual_substitute_name = None
-        duplicate_key = None
-
-        if teacher_value == "NONE":
-            teacher_id = None
-            teacher_name = "Substitute Not Available"
-        elif teacher_value == "MANUAL":
-            teacher_id = None
-            manual_substitute_name = request.form.get(f"manual_teacher_{i}", "").strip()
-            if manual_substitute_name:
-                teacher_name = manual_substitute_name + " (Manual Entry)"
-                duplicate_key = (manual_substitute_name.casefold(), period)
-            else:
-                teacher_name = "Substitute Not Available"
-        else:
-            try:
-                teacher_id = int(teacher_value)
-            except (TypeError, ValueError):
-                flash("Invalid substitute selection.", "danger")
-                return redirect(url_for("suggest_substitutions"))
-            teacher_name = get_teacher_name(teacher_id)
-            if not teacher_name:
-                flash("The selected substitute no longer exists.", "danger")
-                return redirect(url_for("suggest_substitutions"))
-            duplicate_key = (teacher_name.strip().casefold(), period)
-
-        if duplicate_key is not None:
-            if duplicate_key in assigned_substitutes:
-                warning_name = manual_substitute_name or teacher_name
-                flash(
-                    f"{warning_name} is already assigned to another class during Period {period}. "
-                    "Please select a different substitute.",
-                    "danger",
+                requirement_key = (
+                    period,
+                    class_name.casefold(),
+                    (group_label or "").casefold(),
+                    tuple(sorted(absence_ids)),
                 )
-                return redirect(url_for("suggest_substitutions"))
-            assigned_substitutes.add(duplicate_key)
+                if requirement_key in seen_requirements:
+                    flash(f"Duplicate requirement detected for {class_name}, Period {period}.", "danger")
+                    return redirect(url_for("suggest_substitutions"))
+                seen_requirements.add(requirement_key)
 
-        absent_teacher = request.form.get(f"absent_teacher_{i}", "").strip()
-        preview_data.append({
-            "absence_id": absence_ids[0],
-            "absence_ids": absence_ids,
-            "period": period,
-            "class_name": class_name,
-            "group_label": group_label,
-            "teacher_id": teacher_id,
-            "teacher_name": teacher_name,
-            "manual_substitute_name": manual_substitute_name,
-            "absent_teacher": absent_teacher,
-        })
+                teacher_value = request.form.get(f"teacher_{i}", "NONE")
+                manual_substitute_name = None
+                duplicate_key = None
 
-    session["preview_substitutions"] = preview_data
-    return render_template("preview_substitutions.html", substitutions=preview_data)
+                if teacher_value == "NONE":
+                    teacher_id = None
+                    teacher_name = "Substitute Not Available"
+                elif teacher_value == "MANUAL":
+                    teacher_id = None
+                    manual_substitute_name = request.form.get(f"manual_teacher_{i}", "").strip()
+                    if manual_substitute_name:
+                        teacher_name = manual_substitute_name + " (Manual Entry)"
+                        duplicate_key = (manual_substitute_name.casefold(), period)
+                    else:
+                        teacher_name = "Substitute Not Available"
+                else:
+                    try:
+                        teacher_id = int(teacher_value)
+                    except (TypeError, ValueError):
+                        flash("Invalid substitute selection.", "danger")
+                        return redirect(url_for("suggest_substitutions"))
+                    if preview_conn is None:
+                        preview_conn = connect_db()
+                    lookup_started = time.perf_counter()
+                    teacher_lookup_calls += 1
+                    try:
+                        teacher_name = get_teacher_name(teacher_id, conn=preview_conn)
+                    finally:
+                        teacher_lookup_seconds += time.perf_counter() - lookup_started
+                    if not teacher_name:
+                        flash("The selected substitute no longer exists.", "danger")
+                        return redirect(url_for("suggest_substitutions"))
+                    duplicate_key = (teacher_name.strip().casefold(), period)
+
+                if duplicate_key is not None:
+                    if duplicate_key in assigned_substitutes:
+                        warning_name = manual_substitute_name or teacher_name
+                        flash(
+                            f"{warning_name} is already assigned to another class during Period {period}. "
+                            "Please select a different substitute.",
+                            "danger",
+                        )
+                        return redirect(url_for("suggest_substitutions"))
+                    assigned_substitutes.add(duplicate_key)
+
+                absent_teacher = request.form.get(f"absent_teacher_{i}", "").strip()
+                preview_data.append({
+                    "absence_id": absence_ids[0],
+                    "absence_ids": absence_ids,
+                    "period": period,
+                    "class_name": class_name,
+                    "group_label": group_label,
+                    "teacher_id": teacher_id,
+                    "teacher_name": teacher_name,
+                    "manual_substitute_name": manual_substitute_name,
+                    "absent_teacher": absent_teacher,
+                })
+
+            session["preview_substitutions"] = preview_data
+            template_started = time.perf_counter()
+            response = render_template("preview_substitutions.html", substitutions=preview_data)
+            template_seconds = time.perf_counter() - template_started
+            return response
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            if preview_conn is not None:
+                try:
+                    preview_conn.close()
+                except Exception:
+                    app.logger.exception("Failed to close preview substitutions DB connection")
+
+            total_seconds = time.perf_counter() - preview_started
+            print("\n" + "=" * 88, flush=True)
+            print("[ALPHA_PERF] PREVIEW SUBSTITUTIONS POST", flush=True)
+            print(
+                f"[ALPHA_PERF] outcome={outcome} | requirements={request.form.get('count', '0')} "
+                f"| teacher_lookups={teacher_lookup_calls}",
+                flush=True,
+            )
+            print(
+                f"[ALPHA_PERF] teacher_lookup_time={teacher_lookup_seconds:.4f}s "
+                f"| template_render={template_seconds:.4f}s "
+                f"| request_total={total_seconds:.4f}s",
+                flush=True,
+            )
+            print(
+                f"[ALPHA_PERF] Preview POST DB: connections={preview_db_stats['connection_count']} "
+                f"({preview_db_stats['connection_seconds']:.4f}s) "
+                f"| closes={preview_db_stats['close_count']} "
+                f"({preview_db_stats['close_seconds']:.4f}s) "
+                f"| SQL execute/executemany calls={preview_db_stats['query_count']} "
+                f"({preview_db_stats['execute_seconds']:.4f}s) "
+                f"| fetch={preview_db_stats['fetch_seconds']:.4f}s "
+                f"| commits={preview_db_stats['commit_count']} "
+                f"({preview_db_stats['commit_seconds']:.4f}s)",
+                flush=True,
+            )
+            print("=" * 88, flush=True)
 
 
 @app.route("/finalize_substitutions",methods=["POST"])
