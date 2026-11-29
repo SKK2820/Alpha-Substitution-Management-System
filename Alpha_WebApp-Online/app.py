@@ -7,7 +7,7 @@ from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
 from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session)
-from database import get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
+from database import connect_db, get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
 from reportlab.platypus import (SimpleDocTemplate,Table,TableStyle,Paragraph,Spacer)
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -198,11 +198,13 @@ def home():
 
 def _print_substitution_db_stats(label, stats):
     print(
-        "[ALPHA_PERF] %s DB: connections=%d (%.4fs) | SQL execute/executemany calls=%d (%.4fs) | fetch=%.4fs | commits=%d (%.4fs)"
+        "[ALPHA_PERF] %s DB: connections=%d (%.4fs) | closes=%d (%.4fs) | SQL execute/executemany calls=%d (%.4fs) | fetch=%.4fs | commits=%d (%.4fs)"
         % (
             label,
             stats.get("connection_count", 0),
             stats.get("connection_seconds", 0.0),
+            stats.get("close_count", 0),
+            stats.get("close_seconds", 0.0),
             stats.get("query_count", 0),
             stats.get("execute_seconds", 0.0),
             stats.get("fetch_seconds", 0.0),
@@ -266,10 +268,11 @@ def _log_substitution_performance(trace, suggestion_stats, generation_seconds,
         post_db = trace.get("db_stats", {})
         total_queries = post_db.get("query_count", 0) + suggestion_stats.get("query_count", 0)
         total_connections = post_db.get("connection_count", 0) + suggestion_stats.get("connection_count", 0)
+        total_closes = post_db.get("close_count", 0) + suggestion_stats.get("close_count", 0)
         print(
             "[ALPHA_PERF] FLOW TOTAL: end_to_end_record_absence_to_suggestions=%.4fs | "
-            "total_SQL_execute/executemany_calls=%d | total_DB_connections=%d"
-            % (end_to_end_seconds, total_queries, total_connections),
+            "total_SQL_execute/executemany_calls=%d | total_DB_connections=%d | total_DB_closes=%d"
+            % (end_to_end_seconds, total_queries, total_connections, total_closes),
             flush=True,
         )
     else:
@@ -290,7 +293,19 @@ def suggest_substitutions():
 
     with track_database_queries() as suggestion_db_stats:
         generation_start = time.perf_counter()
-        suggestions = generate_substitution_candidates(absence_ids)
+        if absence_ids:
+            # Share a single connection across the absence fetch and all cache
+            # reads made by this suggestions-page generation request.
+            suggestion_connection = connect_db()
+            try:
+                suggestions = generate_substitution_candidates(
+                    absence_ids,
+                    conn=suggestion_connection,
+                )
+            finally:
+                suggestion_connection.close()
+        else:
+            suggestions = generate_substitution_candidates(absence_ids)
         generation_seconds = time.perf_counter() - generation_start
 
     template_start = time.perf_counter()
@@ -1778,36 +1793,45 @@ def record_absence_page():
             absence_ids = []
             duplicates = 0
 
-            for teacher_name in teacher_names:
-                query_count_before = post_db_stats["query_count"]
-                function_start = time.perf_counter()
-                teacher_id = get_teacher_id(teacher_name)
-                teacher_lookup_seconds += time.perf_counter() - function_start
-                teacher_lookup_calls += 1
-                teacher_lookup_queries += post_db_stats["query_count"] - query_count_before
+            # Reuse one TiDB connection for this POST instead of opening three
+            # separate connections for every selected teacher. The SQL, order
+            # of checks/inserts, and per-insert commit behavior stay unchanged.
+            post_connection = connect_db()
+            try:
+                for teacher_name in teacher_names:
+                    query_count_before = post_db_stats["query_count"]
+                    function_start = time.perf_counter()
+                    teacher_id = get_teacher_id(teacher_name, conn=post_connection)
+                    teacher_lookup_seconds += time.perf_counter() - function_start
+                    teacher_lookup_calls += 1
+                    teacher_lookup_queries += post_db_stats["query_count"] - query_count_before
 
-                if teacher_id is None:
-                    flash(f"Teacher '{teacher_name}' not found in the system.", "danger")
-                    continue
+                    if teacher_id is None:
+                        flash(f"Teacher '{teacher_name}' not found in the system.", "danger")
+                        continue
 
-                query_count_before = post_db_stats["query_count"]
-                function_start = time.perf_counter()
-                already_absent = absence_exists(teacher_id, date)
-                duplicate_check_seconds += time.perf_counter() - function_start
-                duplicate_check_calls += 1
-                duplicate_check_queries += post_db_stats["query_count"] - query_count_before
+                    query_count_before = post_db_stats["query_count"]
+                    function_start = time.perf_counter()
+                    already_absent = absence_exists(teacher_id, date, conn=post_connection)
+                    duplicate_check_seconds += time.perf_counter() - function_start
+                    duplicate_check_calls += 1
+                    duplicate_check_queries += post_db_stats["query_count"] - query_count_before
 
-                if already_absent:
-                    duplicates += 1
-                    continue
+                    if already_absent:
+                        duplicates += 1
+                        continue
 
-                query_count_before = post_db_stats["query_count"]
-                function_start = time.perf_counter()
-                absence_id = record_absence(teacher_id, date, day)
-                absence_insert_seconds += time.perf_counter() - function_start
-                absence_insert_calls += 1
-                absence_insert_queries += post_db_stats["query_count"] - query_count_before
-                absence_ids.append(absence_id)
+                    query_count_before = post_db_stats["query_count"]
+                    function_start = time.perf_counter()
+                    absence_id = record_absence(teacher_id, date, day, conn=post_connection)
+                    absence_insert_seconds += time.perf_counter() - function_start
+                    absence_insert_calls += 1
+                    absence_insert_queries += post_db_stats["query_count"] - query_count_before
+                    absence_ids.append(absence_id)
+            finally:
+                # This route owns the shared connection; helper functions do not
+                # close caller-owned connections.
+                post_connection.close()
 
             bookkeeping_start = time.perf_counter()
             # Preserve the existing session hand-off to the suggestions page.
