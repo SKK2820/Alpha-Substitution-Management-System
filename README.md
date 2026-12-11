@@ -5,7 +5,7 @@
 
 ## Comprehensive Developer Handoff
 **Last Updated** 27 November 2026\
-**Hours Spent:** ~ 320 Hours\
+**Hours Spent:** ~ 330 Hours\
 **Document date:** 1 July 2026\
 **Project:** Alpha Substitution Management System\
 **Technology:** Python, Flask, Oracle MySQL, HTML, CSS, Bootstrap\
