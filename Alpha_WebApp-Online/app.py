@@ -7,6 +7,7 @@ from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
 from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session)
+from performance_monitor import install_performance_monitor
 from database import connect_db, get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
 from reportlab.platypus import (SimpleDocTemplate,Table,TableStyle,Paragraph,Spacer)
 from reportlab.lib import colors
@@ -24,6 +25,9 @@ create_database()
 initialize_database()
 
 app = Flask(__name__)
+
+# Request-wide API, database and response-time monitoring for Render logs.
+install_performance_monitor(app)
 
 
 def load_secret_key():
