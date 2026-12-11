@@ -3,11 +3,13 @@ import logging
 import os
 import re
 import time
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 import certifi
 import mysql.connector
+from mysql.connector.pooling import MySQLConnectionPool
 from dotenv import load_dotenv
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -127,26 +129,106 @@ def _database_config(include_database=True):
     return config
 
 
-# Request-scoped SQL instrumentation. It is inactive during normal requests and
-# only counts statements while track_database_queries() is in use.
-_DATABASE_QUERY_STATS = ContextVar("database_query_stats", default=None)
+# Request-scoped SQL instrumentation.
+# A stack is used so the request-wide monitor also sees SQL executed inside
+# narrower track_database_queries() profiling blocks.
+_DATABASE_QUERY_STATS = ContextVar("database_query_stats", default=())
+
+# One pool per Gunicorn worker process. MySQL Connector's pooled connection
+# close() returns the lease to the pool rather than closing the TCP/TLS session.
+_DATABASE_POOL = None
+_DATABASE_POOL_LOCK = threading.Lock()
+_DATABASE_POOL_SIZE = None
+_DATABASE_POOL_PID = None
+
+_POOL_METRICS_LOCK = threading.Lock()
+_POOL_METRICS = {
+    "total_checkouts": 0,
+    "active_leases": 0,
+    "peak_active_leases": 0,
+    "checkout_failures": 0,
+    "returns": 0,
+    "checkout_seconds_total": 0.0,
+    "pool_init_seconds": 0.0,
+}
 
 
-@contextmanager
-def track_database_queries():
-    """Collect SQL/connection timings for the current request context."""
-    stats = {
+def _reset_database_pool_after_fork():
+    """Discard inherited pool state so each Gunicorn child owns its sockets."""
+    global _DATABASE_POOL, _DATABASE_POOL_LOCK, _DATABASE_POOL_SIZE
+    global _DATABASE_POOL_PID, _POOL_METRICS_LOCK, _POOL_METRICS
+
+    _DATABASE_POOL = None
+    _DATABASE_POOL_SIZE = None
+    _DATABASE_POOL_PID = None
+    _DATABASE_POOL_LOCK = threading.Lock()
+    _POOL_METRICS_LOCK = threading.Lock()
+    _POOL_METRICS = {
+        "total_checkouts": 0,
+        "active_leases": 0,
+        "peak_active_leases": 0,
+        "checkout_failures": 0,
+        "returns": 0,
+        "checkout_seconds_total": 0.0,
+        "pool_init_seconds": 0.0,
+    }
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_database_pool_after_fork)
+
+
+def _new_database_stats():
+    return {
         "query_count": 0,
         "execute_seconds": 0.0,
         "fetch_seconds": 0.0,
+        "cursor_close_count": 0,
+        "cursor_close_seconds": 0.0,
         "connection_count": 0,
         "connection_seconds": 0.0,
         "close_count": 0,
         "close_seconds": 0.0,
         "commit_count": 0,
         "commit_seconds": 0.0,
+        "rollback_count": 0,
+        "rollback_seconds": 0.0,
+        "pool_checkout_failures": 0,
     }
-    token = _DATABASE_QUERY_STATS.set(stats)
+
+
+def _active_stats_stack():
+    value = _DATABASE_QUERY_STATS.get()
+    if value is None:
+        return ()
+    # Backward compatibility if a context created by older code left a dict.
+    return value if isinstance(value, tuple) else (value,)
+
+
+def _record_database_stat(key, value=1):
+    """Add a measurement to every active scope (request and nested profiler)."""
+    for stats in _active_stats_stack():
+        stats[key] = stats.get(key, 0) + value
+
+
+def begin_database_request_tracking():
+    """Begin request-wide DB tracking; returns (token, stats) for teardown."""
+    stats = _new_database_stats()
+    token = _DATABASE_QUERY_STATS.set(_active_stats_stack() + (stats,))
+    return token, stats
+
+
+def end_database_request_tracking(token):
+    """Restore the previous DB tracking scope."""
+    if token is not None:
+        _DATABASE_QUERY_STATS.reset(token)
+
+
+@contextmanager
+def track_database_queries():
+    """Collect SQL/connection timings for a local operation within a request."""
+    stats = _new_database_stats()
+    token = _DATABASE_QUERY_STATS.set(_active_stats_stack() + (stats,))
     try:
         yield stats
     finally:
@@ -156,98 +238,256 @@ def track_database_queries():
 class _TrackedCursor:
     """Transparent cursor proxy that counts SQL calls without logging SQL data."""
 
-    def __init__(self, cursor, stats):
+    def __init__(self, cursor):
         self._cursor = cursor
-        self._stats = stats
+        self._closed = False
 
     def execute(self, *args, **kwargs):
-        self._stats["query_count"] += 1
+        _record_database_stat("query_count", 1)
         started = time.perf_counter()
         try:
             return self._cursor.execute(*args, **kwargs)
         finally:
-            self._stats["execute_seconds"] += time.perf_counter() - started
+            _record_database_stat("execute_seconds", time.perf_counter() - started)
 
     def executemany(self, *args, **kwargs):
-        self._stats["query_count"] += 1
+        _record_database_stat("query_count", 1)
         started = time.perf_counter()
         try:
             return self._cursor.executemany(*args, **kwargs)
         finally:
-            self._stats["execute_seconds"] += time.perf_counter() - started
+            _record_database_stat("execute_seconds", time.perf_counter() - started)
 
     def fetchone(self, *args, **kwargs):
         started = time.perf_counter()
         try:
             return self._cursor.fetchone(*args, **kwargs)
         finally:
-            self._stats["fetch_seconds"] += time.perf_counter() - started
+            _record_database_stat("fetch_seconds", time.perf_counter() - started)
 
     def fetchall(self, *args, **kwargs):
         started = time.perf_counter()
         try:
             return self._cursor.fetchall(*args, **kwargs)
         finally:
-            self._stats["fetch_seconds"] += time.perf_counter() - started
+            _record_database_stat("fetch_seconds", time.perf_counter() - started)
 
     def fetchmany(self, *args, **kwargs):
         started = time.perf_counter()
         try:
             return self._cursor.fetchmany(*args, **kwargs)
         finally:
-            self._stats["fetch_seconds"] += time.perf_counter() - started
+            _record_database_stat("fetch_seconds", time.perf_counter() - started)
+
+    def close(self, *args, **kwargs):
+        if self._closed:
+            return None
+        started = time.perf_counter()
+        try:
+            return self._cursor.close(*args, **kwargs)
+        finally:
+            self._closed = True
+            _record_database_stat("cursor_close_count", 1)
+            _record_database_stat(
+                "cursor_close_seconds", time.perf_counter() - started
+            )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
 
 
 class _TrackedConnection:
-    """Transparent connection proxy used only while SQL timing is enabled."""
+    """Proxy that returns pooled connections and records active pool leases."""
 
-    def __init__(self, connection, stats):
+    def __init__(self, connection):
         self._connection = connection
-        self._stats = stats
+        self._released = False
 
     def cursor(self, *args, **kwargs):
-        return _TrackedCursor(self._connection.cursor(*args, **kwargs), self._stats)
+        cursor = self._connection.cursor(*args, **kwargs)
+        return _TrackedCursor(cursor) if _active_stats_stack() else cursor
 
     def commit(self, *args, **kwargs):
-        self._stats["commit_count"] += 1
         started = time.perf_counter()
         try:
             return self._connection.commit(*args, **kwargs)
         finally:
-            self._stats["commit_seconds"] += time.perf_counter() - started
+            _record_database_stat("commit_count", 1)
+            _record_database_stat(
+                "commit_seconds", time.perf_counter() - started
+            )
+
+    def rollback(self, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return self._connection.rollback(*args, **kwargs)
+        finally:
+            _record_database_stat("rollback_count", 1)
+            _record_database_stat(
+                "rollback_seconds", time.perf_counter() - started
+            )
 
     def close(self, *args, **kwargs):
-        self._stats["close_count"] += 1
+        if self._released:
+            return None
         started = time.perf_counter()
         try:
             return self._connection.close(*args, **kwargs)
         finally:
-            self._stats["close_seconds"] += time.perf_counter() - started
+            self._released = True
+            _record_database_stat("close_count", 1)
+            _record_database_stat(
+                "close_seconds", time.perf_counter() - started
+            )
+            _record_pool_return()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
 
     def __getattr__(self, name):
         return getattr(self._connection, name)
 
 
+def _configured_pool_size():
+    raw_size = (os.getenv("DB_POOL_SIZE", "5").strip() or "5")
+    try:
+        pool_size = int(raw_size)
+    except ValueError as exc:
+        raise RuntimeError("DB_POOL_SIZE must be an integer between 1 and 32.") from exc
+    if not 1 <= pool_size <= 32:
+        raise RuntimeError("DB_POOL_SIZE must be between 1 and 32.")
+    return pool_size
+
+
+def _get_database_pool():
+    """Create the per-worker pool lazily so imports do not open DB sockets."""
+    global _DATABASE_POOL, _DATABASE_POOL_SIZE, _DATABASE_POOL_PID
+
+    current_pid = os.getpid()
+    if _DATABASE_POOL is not None and _DATABASE_POOL_PID == current_pid:
+        return _DATABASE_POOL
+
+    with _DATABASE_POOL_LOCK:
+        if _DATABASE_POOL is not None and _DATABASE_POOL_PID == current_pid:
+            return _DATABASE_POOL
+
+        # A safety net in addition to register_at_fork(), for runtimes where
+        # at-fork callbacks are unavailable.
+        _DATABASE_POOL = None
+        _DATABASE_POOL_SIZE = None
+        _DATABASE_POOL_PID = None
+
+        pool_size = _configured_pool_size()
+        pool_name = "alpha_tidb_%s" % os.getpid()
+        started = time.perf_counter()
+        try:
+            pool = MySQLConnectionPool(
+                pool_name=pool_name,
+                pool_size=pool_size,
+                pool_reset_session=True,
+                **_database_config(),
+            )
+        except Exception as pool_error:
+            print(
+                "[ALPHA_PERF] DB_POOL_INIT_FAILED | pid=%s | error_type=%s"
+                % (os.getpid(), type(pool_error).__name__),
+                flush=True,
+            )
+            raise
+        initialization_seconds = time.perf_counter() - started
+
+        _DATABASE_POOL = pool
+        _DATABASE_POOL_SIZE = pool_size
+        _DATABASE_POOL_PID = current_pid
+        with _POOL_METRICS_LOCK:
+            _POOL_METRICS["pool_init_seconds"] = initialization_seconds
+
+        print(
+            "[ALPHA_PERF] DB_POOL_READY | pid=%s | pool_size=%d | initialization_ms=%.2f"
+            % (os.getpid(), pool_size, initialization_seconds * 1000.0),
+            flush=True,
+        )
+        return _DATABASE_POOL
+
+
+def _record_pool_checkout(elapsed_seconds):
+    with _POOL_METRICS_LOCK:
+        _POOL_METRICS["total_checkouts"] += 1
+        _POOL_METRICS["active_leases"] += 1
+        _POOL_METRICS["peak_active_leases"] = max(
+            _POOL_METRICS["peak_active_leases"],
+            _POOL_METRICS["active_leases"],
+        )
+        _POOL_METRICS["checkout_seconds_total"] += elapsed_seconds
+
+
+def _record_pool_checkout_failure():
+    with _POOL_METRICS_LOCK:
+        _POOL_METRICS["checkout_failures"] += 1
+    _record_database_stat("pool_checkout_failures", 1)
+
+
+def _record_pool_return():
+    with _POOL_METRICS_LOCK:
+        _POOL_METRICS["returns"] += 1
+        _POOL_METRICS["active_leases"] = max(
+            0, _POOL_METRICS["active_leases"] - 1
+        )
+
+
+def get_database_pool_metrics():
+    """Return process-local pool counters for Render performance logs."""
+    with _POOL_METRICS_LOCK:
+        metrics = dict(_POOL_METRICS)
+    metrics["pool_size"] = _DATABASE_POOL_SIZE or _configured_pool_size()
+    metrics["pool_initialized"] = (
+        _DATABASE_POOL is not None and _DATABASE_POOL_PID == os.getpid()
+    )
+    if metrics["total_checkouts"]:
+        metrics["average_checkout_seconds"] = (
+            metrics["checkout_seconds_total"] / metrics["total_checkouts"]
+        )
+    else:
+        metrics["average_checkout_seconds"] = 0.0
+    return metrics
+
+
 def _active_database_query_count():
-    """Current request's SQL statement count, or zero when tracking is inactive."""
-    stats = _DATABASE_QUERY_STATS.get()
-    return stats["query_count"] if stats is not None else 0
+    """SQL count in the innermost active profiling scope, or zero."""
+    stack = _active_stats_stack()
+    return stack[-1]["query_count"] if stack else 0
 
 
 def connect_db():
-    stats = _DATABASE_QUERY_STATS.get()
-    if stats is None:
-        return mysql.connector.connect(**_database_config())
-
+    """Acquire a reusable TiDB connection from this worker's bounded pool."""
     started = time.perf_counter()
-    connection = mysql.connector.connect(**_database_config())
-    stats["connection_count"] += 1
-    stats["connection_seconds"] += time.perf_counter() - started
-    return _TrackedConnection(connection, stats)
+    try:
+        connection = _get_database_pool().get_connection()
+    except Exception as pool_error:
+        _record_pool_checkout_failure()
+        print(
+            "[ALPHA_PERF] DB_POOL_CHECKOUT_FAILED | pid=%s | error_type=%s"
+            % (os.getpid(), type(pool_error).__name__),
+            flush=True,
+        )
+        raise
 
+    elapsed = time.perf_counter() - started
+    _record_pool_checkout(elapsed)
+    _record_database_stat("connection_count", 1)
+    _record_database_stat("connection_seconds", elapsed)
+    return _TrackedConnection(connection)
 
 def create_database():
     config = _database_config(include_database=False)
