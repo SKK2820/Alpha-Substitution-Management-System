@@ -352,6 +352,75 @@ def mobile_me():
     )
 
 
+@mobile_api.route("/push/register", methods=["POST"])
+@mobile_auth_required
+def mobile_register_push_device():
+    payload = _json_payload()
+    if payload is None:
+        return _json_error("json_required", "Send the push device details as JSON.", 415)
+    push_token = payload.get("expoPushToken")
+    platform = payload.get("platform", "android")
+    device_name = payload.get("deviceName")
+    if (not isinstance(push_token, str)
+            or not (push_token.startswith("ExponentPushToken[") or push_token.startswith("ExpoPushToken["))
+            or len(push_token) > 255):
+        return _json_error("invalid_push_token", "A valid Expo push token is required.", 400)
+    if platform not in ("android", "ios"):
+        return _json_error("invalid_platform", "The device platform is invalid.", 400)
+    if device_name is not None and not isinstance(device_name, str):
+        return _json_error("invalid_device_name", "The device name is invalid.", 400)
+    try:
+        from notifications import register_push_device
+        register_push_device(g.mobile_user["id"], g.mobile_token_hash, push_token, platform, (device_name or "")[:120])
+        return _json_success({"message": "Push notifications enabled for this device."})
+    except Exception:
+        logger.exception("Could not register push device for mobile user id %s", g.mobile_user["id"])
+        return _json_error("push_registration_failed", "Could not enable push notifications on this device.", 503)
+
+
+@mobile_api.route("/notifications", methods=["GET"])
+@mobile_auth_required
+def mobile_list_notifications():
+    filter_value = (request.args.get("filter") or "all").strip().lower()
+    if filter_value not in ("all", "unread", "read"):
+        return _json_error("invalid_filter", "Choose all, unread, or read notifications.", 400)
+    try:
+        from notifications import list_notifications
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except (TypeError, ValueError):
+            limit = 100
+        return _json_success(list_notifications(g.mobile_user["id"], filter_value, limit))
+    except Exception:
+        logger.exception("Could not load notifications for mobile user id %s", g.mobile_user["id"])
+        return _json_error("notifications_unavailable", "Could not load your notifications.", 503)
+
+
+@mobile_api.route("/notifications/<int:notification_id>/read", methods=["POST"])
+@mobile_auth_required
+def mobile_mark_notification_read(notification_id: int):
+    try:
+        from notifications import mark_notification_read
+        if not mark_notification_read(g.mobile_user["id"], notification_id):
+            return _json_error("notification_not_found", "This notification could not be found.", 404)
+        return _json_success({"message": "Notification marked as read."})
+    except Exception:
+        logger.exception("Could not mark notification %s as read for user id %s", notification_id, g.mobile_user["id"])
+        return _json_error("notification_update_failed", "Could not update this notification.", 503)
+
+
+@mobile_api.route("/notifications/read-all", methods=["POST"])
+@mobile_auth_required
+def mobile_mark_all_notifications_read():
+    try:
+        from notifications import mark_all_notifications_read
+        count = mark_all_notifications_read(g.mobile_user["id"])
+        return _json_success({"message": "All notifications marked as read.", "updatedCount": count})
+    except Exception:
+        logger.exception("Could not mark all notifications read for user id %s", g.mobile_user["id"])
+        return _json_error("notification_update_failed", "Could not update your notifications.", 503)
+
+
 @mobile_api.route("/dashboard", methods=["GET"])
 @mobile_auth_required
 def mobile_dashboard():
@@ -489,6 +558,7 @@ def mobile_logout():
             """,
             (g.mobile_token_hash,),
         )
+        cursor.execute("DELETE FROM mobile_push_devices WHERE session_token_hash=%s", (g.mobile_token_hash,))
         conn.commit()
     except Exception:
         if conn is not None:
@@ -763,6 +833,12 @@ def mobile_record_absences_and_suggest():
         finally:
             absence_conn.close()
 
+        # Each Alpha record_absence() call commits before this post-commit hook.
+        from notifications import notify_absence_created, safe_notification_call
+        for absence_id, created in zip(created_ids, created_names):
+            safe_notification_call(notify_absence_created, created["teacherId"], absence_id,
+                                   date_text, day, g.mobile_user["id"], created["name"])
+
         if not created_ids:
             return _json_success({
                 "date": date_text,
@@ -994,6 +1070,8 @@ def mobile_finalize_substitutions():
         from database import insert_substitutions_batch
         # IMPORTANT: use Alpha's unchanged batch insertion helper.
         insert_substitutions_batch(preview_data)
+        from notifications import notify_substitutions_finalized, safe_notification_call
+        safe_notification_call(notify_substitutions_finalized, preview_data, g.mobile_user["id"])
         _delete_mobile_draft()
         return _json_success({
             "message": "Substitution timetable finalized successfully.",
@@ -1064,6 +1142,8 @@ def mobile_admin_teachers():
         if not isinstance(classes, list) or any(not isinstance(value, str) or value not in ADMIN_CLASSES for value in classes):
             return _json_error("invalid_classes", "One or more selected classes are invalid.", 400)
         add_teacher(name, subject, contact, parsed_timetable, list(dict.fromkeys(classes)))
+        from notifications import notify_account_created_by_name, safe_notification_call
+        safe_notification_call(notify_account_created_by_name, name)
         return _json_success({
             "message": "Teacher added successfully.",
             "initialUsername": _teacher_username_from_name(name),
@@ -1138,9 +1218,21 @@ def mobile_admin_teacher_detail(teacher_id):
             return _json_error("invalid_timetable", "Enter all five weekdays with nine periods each.", 400)
         if not isinstance(classes, list) or any(not isinstance(value, str) or value not in ADMIN_CLASSES for value in classes):
             return _json_error("invalid_classes", "One or more selected classes are invalid.", 400)
-        if not get_teacher(teacher_id):
+        existing_teacher = get_teacher(teacher_id)
+        if not existing_teacher:
             return _json_error("teacher_not_found", "Teacher not found.", 404)
-        update_teacher_full(teacher_id, name, subject, contact, list(dict.fromkeys(classes)), timetable)
+        from database import get_full_timetable, get_teacher_classes
+        try:
+            old_timetable = get_full_timetable(teacher_id)
+            old_classes = get_teacher_classes(teacher_id)
+        except Exception:
+            logger.exception("Could not snapshot teacher timetable before saving; continuing with the existing update operation")
+            old_timetable, old_classes = None, None
+        normalized_classes = list(dict.fromkeys(classes))
+        update_teacher_full(teacher_id, name, subject, contact, normalized_classes, timetable)
+        from notifications import notify_timetable_changes, safe_notification_call
+        safe_notification_call(notify_timetable_changes, teacher_id, name, old_timetable, timetable,
+                               old_classes, normalized_classes, g.mobile_user["id"])
         return _json_success({"message": "Teacher details and timetable updated successfully."})
     except Exception:
         logger.exception("Mobile teacher update failed for teacher id %s", teacher_id)
@@ -1194,6 +1286,12 @@ def mobile_delete_admin_absence(absence_id: int):
     try:
         check_conn = connect_db()
         cursor = check_conn.cursor()
+        from notifications import get_absence_notification_context
+        try:
+            absence_context = get_absence_notification_context(absence_id)
+        except Exception:
+            logger.exception("Could not snapshot absence %s before deletion; continuing with Alpha's existing delete helper", absence_id)
+            absence_context = None
         cursor.execute("SELECT id FROM absences WHERE id=%s LIMIT 1", (absence_id,))
         exists = cursor.fetchone()
         cursor.close()
@@ -1210,6 +1308,8 @@ def mobile_delete_admin_absence(absence_id: int):
 
         from database import delete_absence
         delete_absence(absence_id)
+        from notifications import notify_absence_deleted, safe_notification_call
+        safe_notification_call(notify_absence_deleted, absence_context, g.mobile_user["id"])
         return _json_success({
             "message": "Absence and its linked substitution association(s) deleted successfully.",
             "absenceId": absence_id,
@@ -1318,6 +1418,12 @@ def mobile_update_substitution_teacher(substitution_id: int):
     }
     try:
         from database import update_substitution_teacher
+        from notifications import get_substitution_notification_context
+        try:
+            previous_assignment = get_substitution_notification_context(substitution_id)
+        except Exception:
+            logger.exception("Could not snapshot substitution %s before editing; continuing with Alpha's existing validator", substitution_id)
+            previous_assignment = None
         status = update_substitution_teacher(substitution_id, teacher_id)
     except Exception:
         logger.exception(
@@ -1331,6 +1437,9 @@ def mobile_update_substitution_teacher(substitution_id: int):
         )
 
     message = messages.get(status)
+    if status == "updated":
+        from notifications import notify_substitution_reassigned, safe_notification_call
+        safe_notification_call(notify_substitution_reassigned, previous_assignment, teacher_id, g.mobile_user["id"])
     if status in ("updated", "unchanged"):
         return _json_success({"status": status, "message": message})
 
@@ -1373,6 +1482,8 @@ def mobile_change_own_password():
         if user is None:
             return _json_error("incorrect_current_password", "Your current password is incorrect.", 401)
         update_user_password(g.mobile_user["id"], new_password)
+        from notifications import notify_password_changed, safe_notification_call
+        safe_notification_call(notify_password_changed, g.mobile_user["id"], g.mobile_user["role"])
         return _json_success({"message": "Your login password has been changed successfully."})
     except Exception:
         logger.exception("Mobile own-password change failed for user id %s", g.mobile_user["id"])
@@ -1398,6 +1509,8 @@ def mobile_change_staff_password():
         if not verify_staff_password(current_password):
             return _json_error("incorrect_current_staff_password", "The current staff password is incorrect.", 401)
         update_staff_password(new_password)
+        from notifications import notify_staff_password_changed, safe_notification_call
+        safe_notification_call(notify_staff_password_changed, g.mobile_user["id"])
         return _json_success({"message": "The shared staff password has been changed successfully."})
     except Exception:
         logger.exception("Mobile staff-password change failed for admin id %s", g.mobile_user["id"])
