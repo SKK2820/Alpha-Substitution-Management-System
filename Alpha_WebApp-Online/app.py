@@ -57,6 +57,11 @@ from mobile_api import mobile_api, initialize_mobile_api
 app.register_blueprint(mobile_api)
 initialize_mobile_api()
 
+# New notification tables are additive and live independently of Alpha's
+# existing substitution and teacher data tables.
+from notifications import initialize_notifications
+initialize_notifications()
+
 
 # ---------------------------------------------------------------
 # CENTRAL ACCESS CONTROL  (fail-closed)
@@ -537,6 +542,8 @@ def finalize_substitutions():
         insert_substitutions_batch(
             substitutions
         )
+        from notifications import notify_substitutions_finalized, safe_notification_call
+        safe_notification_call(notify_substitutions_finalized, substitutions, session.get("user_id"))
 
     session.pop(
         "preview_substitutions",
@@ -687,6 +694,8 @@ def change_admin_password():
             update_admin_password(
                 new_password
             )
+            from notifications import notify_password_changed, safe_notification_call
+            safe_notification_call(notify_password_changed, session.get("user_id"), "admin")
 
             flash(
                 "Admin password changed successfully!",
@@ -1263,6 +1272,8 @@ def change_password():
 
                 new_password
             )
+            from notifications import notify_password_changed, safe_notification_call
+            safe_notification_call(notify_password_changed, session.get("user_id"), session.get("role", "teacher"))
 
             flash(
                 "Password changed successfully!",
@@ -1338,6 +1349,8 @@ def change_staff_password():
             update_staff_password(
                 new_password
             )
+            from notifications import notify_staff_password_changed, safe_notification_call
+            safe_notification_call(notify_staff_password_changed, session.get("user_id"))
 
             flash(
                 "Staff password changed successfully!",
@@ -1768,7 +1781,16 @@ def update_substitution_teacher_route(substitution_id):
     try:
         raw_teacher_id = request.form.get("teacher_id", "").strip()
         teacher_id = int(raw_teacher_id)
+        from notifications import get_substitution_notification_context
+        try:
+            previous_assignment = get_substitution_notification_context(substitution_id)
+        except Exception:
+            app.logger.exception("Could not snapshot substitution %s before editing; continuing with Alpha's existing validator", substitution_id)
+            previous_assignment = None
         status = save_substitution_teacher(substitution_id, teacher_id)
+        if status == "updated":
+            from notifications import notify_substitution_reassigned, safe_notification_call
+            safe_notification_call(notify_substitution_reassigned, previous_assignment, teacher_id, session.get("user_id"))
     except (TypeError, ValueError):
         status = "invalid_input"
     except Exception:
@@ -1797,7 +1819,15 @@ def update_substitution_teacher_route(substitution_id):
 
 @app.route("/delete_absence/<int:absence_id>", methods=["POST"])
 def delete_absence_page(absence_id):
+    from notifications import get_absence_notification_context
+    try:
+        absence_context = get_absence_notification_context(absence_id)
+    except Exception:
+        app.logger.exception("Could not snapshot absence %s before deletion; continuing with Alpha's existing delete helper", absence_id)
+        absence_context = None
     delete_absence(absence_id)
+    from notifications import notify_absence_deleted, safe_notification_call
+    safe_notification_call(notify_absence_deleted, absence_context, session.get("user_id"))
 
     flash(
         "Absence deleted successfully!",
@@ -1863,6 +1893,7 @@ def record_absence_page():
                 return redirect(url_for("record_absence_page"))
 
             absence_ids = []
+            absence_notification_rows = []
             duplicates = 0
 
             # Reuse one TiDB connection for this POST instead of opening three
@@ -1900,6 +1931,7 @@ def record_absence_page():
                     absence_insert_calls += 1
                     absence_insert_queries += post_db_stats["query_count"] - query_count_before
                     absence_ids.append(absence_id)
+                    absence_notification_rows.append((teacher_id, absence_id, teacher_name))
             finally:
                 # This route owns the shared connection; helper functions do not
                 # close caller-owned connections.
@@ -1924,6 +1956,7 @@ def record_absence_page():
 
             post_bookkeeping_seconds = time.perf_counter() - bookkeeping_start
 
+        # Keep the original POST timing boundary before optional notifications.
         post_total_seconds = time.perf_counter() - post_start
         session["_substitution_perf_trace"] = {
             "trace_id": trace_id,
@@ -1945,6 +1978,14 @@ def record_absence_page():
             "post_total_seconds": post_total_seconds,
             "db_stats": dict(post_db_stats),
         }
+
+        # Notify only after each absence helper has committed and after leaving
+        # SQL instrumentation so notification reads/writes do not pollute the
+        # existing Alpha substitution performance measurements.
+        from notifications import notify_absence_created, safe_notification_call
+        for teacher_id, absence_id, teacher_name in absence_notification_rows:
+            safe_notification_call(notify_absence_created, teacher_id, absence_id, date, day,
+                                   session.get("user_id"), teacher_name)
 
         return redirect(url_for("suggest_substitutions"))
 
@@ -2063,6 +2104,8 @@ def add_teacher_page():
                 timetable,
                 classes_selected
             )
+            from notifications import notify_account_created_by_name, safe_notification_call
+            safe_notification_call(notify_account_created_by_name, name)
 
             flash(
                 "Teacher added successfully!",
@@ -2747,6 +2790,14 @@ def edit_teacher_page(teacher_id):
                 [day] + periods
             )
 
+        # Snapshot the old timetable and class capabilities for post-commit alerts.
+        try:
+            old_timetable = get_full_timetable(teacher_id)
+            old_classes = get_teacher_classes(teacher_id)
+        except Exception:
+            app.logger.exception("Could not snapshot teacher timetable before saving; continuing with Alpha's existing update helper")
+            old_timetable, old_classes = None, None
+
         # Update teacher information,
         # capable classes and timetable
         # using ONE database connection
@@ -2759,6 +2810,9 @@ def edit_teacher_page(teacher_id):
             selected_classes,
             timetable
         )
+        from notifications import notify_timetable_changes, safe_notification_call
+        safe_notification_call(notify_timetable_changes, teacher_id, name, old_timetable,
+                               timetable, old_classes, selected_classes, session.get("user_id"))
 
         flash(
             "Changes saved successfully!",
