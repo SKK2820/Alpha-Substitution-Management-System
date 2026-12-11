@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+import threading
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -21,6 +22,12 @@ from database import connect_db
 logger = logging.getLogger(__name__)
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
 _PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="alpha-push")
+# Keep notification persistence/recipient lookups off the request thread.
+# The semaphore bounds both running and queued callbacks so a burst of
+# school changes cannot create an unbounded notification backlog.
+_NOTIFICATION_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="alpha-notify")
+_NOTIFICATION_QUEUE_LIMIT = 256
+_NOTIFICATION_QUEUE_SLOTS = threading.BoundedSemaphore(_NOTIFICATION_QUEUE_LIMIT)
 
 
 def initialize_notifications() -> None:
@@ -295,37 +302,64 @@ def _format_date(value) -> str:
 
 
 def get_absence_notification_context(absence_id: int) -> dict | None:
-    """Capture the absence identity and substitution links before deletion."""
+    """Capture an absence and its linked substitutions before deletion.
+
+    Use separate lookups instead of a subquery in a JOIN ON clause. TiDB Cloud
+    rejects that ON-clause pattern (error 1105), while these two queries retain
+    support for both legacy substitutions.absence_id links and the newer
+    substitution_absences relationship table.
+    """
     conn = connect_db()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT a.id, a.teacher_id, a.date, a.day,
-                   s.id, s.substitute_teacher_id, s.period,
-                   COALESCE(s.group_label, s.class_name)
-            FROM absences a
-            LEFT JOIN substitutions s
-              ON s.absence_id = a.id
-              OR s.id IN (
-                    SELECT sa.substitution_id
-                    FROM substitution_absences sa
-                    WHERE sa.absence_id = a.id
-              )
-            WHERE a.id=%s
+            SELECT id, teacher_id, date, day
+            FROM absences
+            WHERE id=%s
+            LIMIT 1
         """, (absence_id,))
-        rows = cursor.fetchall()
-        if not rows:
+        absence_row = cursor.fetchone()
+        if not absence_row:
             return None
-        first = rows[0]
+
+        # UNION (rather than UNION ALL) avoids duplicate notifications when a
+        # legacy direct link and a relationship-table link both exist.
+        cursor.execute("""
+            SELECT
+                s.id AS substitution_id,
+                s.substitute_teacher_id,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS class_name
+            FROM substitutions s
+            WHERE s.absence_id=%s
+
+            UNION
+
+            SELECT
+                s.id AS substitution_id,
+                s.substitute_teacher_id,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS class_name
+            FROM substitution_absences sa
+            INNER JOIN substitutions s
+                ON s.id=sa.substitution_id
+            WHERE sa.absence_id=%s
+        """, (absence_id, absence_id))
+        substitution_rows = cursor.fetchall()
+
         return {
-            "absence_id": int(first[0]),
-            "teacher_id": int(first[1]),
-            "date": _format_date(first[2]),
-            "day": str(first[3] or ""),
+            "absence_id": int(absence_row[0]),
+            "teacher_id": int(absence_row[1]),
+            "date": _format_date(absence_row[2]),
+            "day": str(absence_row[3] or ""),
             "substitutions": [
-                {"id": int(row[4]), "teacher_id": int(row[5]) if row[5] is not None else None,
-                 "period": row[6], "class_name": str(row[7] or "")}
-                for row in rows if row[4] is not None
+                {
+                    "id": int(row[0]),
+                    "teacher_id": int(row[1]) if row[1] is not None else None,
+                    "period": row[2],
+                    "class_name": str(row[3] or ""),
+                }
+                for row in substitution_rows
             ],
         }
     finally:
@@ -738,9 +772,45 @@ def mark_all_notifications_read(user_id: int) -> int:
         conn.close()
 
 
-def safe_notification_call(callback, *args, **kwargs) -> None:
-    """Never let optional notification delivery break a committed Alpha action."""
+def _run_notification_callback(callback, args: tuple, kwargs: dict) -> None:
+    """Execute one optional notification callback outside the request thread."""
+    callback_name = getattr(callback, "__name__", callback.__class__.__name__)
     try:
         callback(*args, **kwargs)
     except Exception:
-        logger.exception("Post-commit Alpha notification hook failed")
+        logger.exception("Post-commit Alpha notification hook failed (%s)", callback_name)
+    finally:
+        _NOTIFICATION_QUEUE_SLOTS.release()
+
+
+def safe_notification_call(callback, *args, **kwargs) -> None:
+    """Queue optional notifications without delaying a committed Alpha action.
+
+    The notification callback may perform recipient lookups and several
+    notification-table writes. Those operations must not run synchronously in
+    a web/mobile request after the underlying Alpha action has committed.
+    Running them in a small worker pool keeps notification database activity
+    isolated from the substitution workflow.
+
+    A bounded semaphore limits running plus queued callbacks. If the queue is
+    full or the executor is shutting down, the optional notification is
+    skipped and logged rather than blocking or failing the school operation.
+    """
+    callback_name = getattr(callback, "__name__", callback.__class__.__name__)
+    if not callable(callback):
+        logger.error("Skipping non-callable Alpha notification hook: %r", callback)
+        return
+
+    if not _NOTIFICATION_QUEUE_SLOTS.acquire(blocking=False):
+        logger.warning(
+            "Skipping optional Alpha notification hook (%s): notification queue is full (%s)",
+            callback_name,
+            _NOTIFICATION_QUEUE_LIMIT,
+        )
+        return
+
+    try:
+        _NOTIFICATION_EXECUTOR.submit(_run_notification_callback, callback, args, kwargs)
+    except Exception:
+        _NOTIFICATION_QUEUE_SLOTS.release()
+        logger.exception("Could not queue Alpha notification hook (%s)", callback_name)
