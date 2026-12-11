@@ -51,6 +51,13 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("RENDER") == "true"
 
 
+# Additive mobile JSON API. The API authenticates bearer tokens itself;
+# existing browser-session routes and login behaviour remain unchanged.
+from mobile_api import mobile_api, initialize_mobile_api
+app.register_blueprint(mobile_api)
+initialize_mobile_api()
+
+
 # ---------------------------------------------------------------
 # CENTRAL ACCESS CONTROL  (fail-closed)
 # Every route is ADMIN-ONLY unless it is listed below.
@@ -82,7 +89,12 @@ SELF_OR_ADMIN_ENDPOINTS = {
 def enforce_access_control():
     endpoint = request.endpoint
 
-    if endpoint is None or endpoint in PUBLIC_ENDPOINTS:
+    # Mobile API endpoints manage their own bearer-token authentication.
+    if (
+        endpoint is None
+        or endpoint in PUBLIC_ENDPOINTS
+        or endpoint.startswith("mobile_api.")
+    ):
         return None
 
     role = session.get("role")
@@ -124,6 +136,11 @@ app.jinja_env.globals["csrf_token"] = csrf_token
 
 @app.before_request
 def verify_csrf_token():
+    # Native mobile JSON requests use bearer-token authentication, not the
+    # browser's cookie + CSRF-token flow. Do not alter the web form checks.
+    if request.path.startswith("/api/mobile/"):
+        return None
+
     if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
         return None
 
@@ -2854,4 +2871,11 @@ def teachers_page():
 
 
 if __name__ == "__main__":
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
+    # Bind to the LAN interface so a phone on the same private Wi-Fi network
+    # can reach the local development server. Production WSGI servers ignore
+    # this block and use their configured bind address.
+    app.run(
+        host=os.environ.get("FLASK_HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "5000")),
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+    )
