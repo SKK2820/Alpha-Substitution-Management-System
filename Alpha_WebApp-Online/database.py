@@ -1065,6 +1065,42 @@ def get_all_absences_report():
 
     return records
 
+def get_absences_report_by_date_range(start_date, end_date):
+    """Return absence report rows within an inclusive date range.
+
+    This is a read-only companion to get_all_absences_report(). Keeping the
+    existing all-record helper unchanged preserves the all-absences export
+    path while allowing date-range exports to use the absences.date index.
+    """
+    conn = connect_db()
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                t.name,
+                a.date,
+                a.day
+            FROM absences AS a
+            JOIN teachers AS t
+              ON a.teacher_id = t.id
+            WHERE a.date BETWEEN %s AND %s
+            ORDER BY a.date DESC
+            """,
+            (start_date, end_date),
+        )
+        return cursor.fetchall()
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            finally:
+                conn.close()
+        else:
+            conn.close()
+
+
 def update_admin_password(new_password):
     conn = connect_db()
     c = conn.cursor()
@@ -3794,4 +3830,3 @@ def generate_substitution_candidates(absence_ids, conn=None):
         flush=True,
     )
     return suggestions
-
