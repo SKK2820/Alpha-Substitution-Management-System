@@ -7,6 +7,7 @@ The existing browser-session routes and substitution engine are not modified.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -626,6 +627,99 @@ def _json_payload():
 
 def _draft_key():
     return g.mobile_token_hash
+
+
+@mobile_api.route("/internal/maintenance/cleanup", methods=["POST"])
+def mobile_maintenance_cleanup():
+    """Remove expired mobile sessions and orphaned substitution drafts.
+
+    This endpoint is intended for an external scheduler. It deliberately uses
+    a dedicated shared secret rather than a mobile bearer token, and fails
+    closed when the secret has not been configured in the environment.
+    """
+    expected_secret = os.environ.get("ALPHA_CLEANUP_SECRET", "").strip()
+    supplied_secret = request.headers.get("X-Alpha-Cleanup-Secret", "").strip()
+
+    if not expected_secret:
+        logger.error("Mobile maintenance cleanup is disabled: ALPHA_CLEANUP_SECRET is not configured")
+        return _json_error(
+            "maintenance_not_configured",
+            "The maintenance endpoint is not configured.",
+            503,
+        )
+
+    if not supplied_secret or not hmac.compare_digest(supplied_secret, expected_secret):
+        return _json_error(
+            "maintenance_authentication_required",
+            "A valid maintenance secret is required.",
+            403,
+        )
+
+    started = time.perf_counter()
+    conn = None
+    cursor = None
+    try:
+        conn = connect_db()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            DELETE FROM mobile_api_sessions
+            WHERE expires_at <= UTC_TIMESTAMP()
+            """
+        )
+        deleted_sessions = max(int(cursor.rowcount or 0), 0)
+
+        cursor.execute(
+            """
+            DELETE FROM mobile_substitution_drafts
+            WHERE expires_at <= UTC_TIMESTAMP()
+              AND (
+                  status <> 'finalizing'
+                  OR updated_at <= UTC_TIMESTAMP() - INTERVAL 60 MINUTE
+              )
+            """
+        )
+        deleted_drafts = max(int(cursor.rowcount or 0), 0)
+
+        conn.commit()
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        print(
+            "[ALPHA_CLEANUP] SUCCESS"
+            " | sessions_deleted=%d | drafts_deleted=%d | duration_ms=%.2f"
+            % (deleted_sessions, deleted_drafts, duration_ms),
+            flush=True,
+        )
+        response = _json_success({
+            "sessionsDeleted": deleted_sessions,
+            "draftsDeleted": deleted_drafts,
+            "durationMs": duration_ms,
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                logger.exception("Mobile maintenance cleanup rollback failed")
+        logger.exception("Mobile maintenance cleanup failed")
+        return _json_error(
+            "maintenance_cleanup_failed",
+            "The maintenance cleanup could not be completed.",
+            503,
+        )
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                logger.exception("Mobile maintenance cleanup cursor close failed")
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                logger.exception("Mobile maintenance cleanup connection close failed")
 
 
 def _save_mobile_draft(absence_ids, suggestions):
@@ -1898,7 +1992,12 @@ def mobile_admin_export(report_type: str, scope: str):
 
     try:
         from mobile_report_exports import build_excel_report, build_pdf_report
-        from database import get_all_absences_report, connect_db, _SUBSTITUTION_ABSENCE_SUMMARY_SQL
+        from database import (
+            get_all_absences_report,
+            get_absences_report_by_date_range,
+            connect_db,
+            _SUBSTITUTION_ABSENCE_SUMMARY_SQL,
+        )
 
         today = date.today()
         generated_at = datetime.now()
@@ -1907,9 +2006,8 @@ def mobile_admin_export(report_type: str, scope: str):
         )
 
         if report_type == "absences":
-            source_rows = get_all_absences_report()
             if scope == "all":
-                selected_rows = source_rows
+                selected_rows = get_all_absences_report()
                 report_title = "ALL ABSENCES REPORT"
                 period_label = "All available absence records"
                 file_stem = "Alpha_Absences_All"
@@ -1927,10 +2025,7 @@ def mobile_admin_export(report_type: str, scope: str):
                     return _json_error(
                         "invalid_date_range", "The end date must be on or after the start date.", 400
                     )
-                selected_rows = [
-                    row for row in source_rows
-                    if start_date <= _mobile_report_date(row[1]) <= end_date
-                ]
+                selected_rows = get_absences_report_by_date_range(start_date, end_date)
                 report_title = "ABSENCES BY DATE RANGE"
                 period_label = f"{start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')} (inclusive)"
                 file_stem = f"Alpha_Absences_{start_date.isoformat()}_to_{end_date.isoformat()}"
