@@ -24,7 +24,8 @@ from database import connect_db, login_user
 logger = logging.getLogger(__name__)
 mobile_api = Blueprint("mobile_api", __name__, url_prefix="/api/mobile")
 
-SESSION_HOURS = 8
+MOBILE_SESSION_DAYS = 7
+DRAFT_HOURS = 8
 MAX_USERNAME_LENGTH = 150
 MAX_PASSWORD_LENGTH = 1024
 
@@ -252,7 +253,7 @@ def mobile_login():
     raw_token = secrets.token_urlsafe(48)
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-    expires_at = now_utc + timedelta(hours=SESSION_HOURS)
+    expires_at = now_utc + timedelta(days=MOBILE_SESSION_DAYS)
 
     conn = None
     cursor = None
@@ -733,7 +734,7 @@ def mobile_maintenance_cleanup():
 
 def _save_mobile_draft(absence_ids, suggestions):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    expires = now + timedelta(hours=SESSION_HOURS)
+    expires = now + timedelta(hours=DRAFT_HOURS)
     conn = connect_db()
     cursor = conn.cursor()
     try:
