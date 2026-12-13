@@ -410,37 +410,62 @@ def _format_date(value) -> str:
 
 
 def get_absence_notification_context(absence_id: int) -> dict | None:
-    """Capture the absence identity and substitution links before deletion."""
+    """Capture an absence and its linked substitutions before deletion.
+
+    Use separate lookups instead of a subquery in a JOIN ON clause. TiDB Cloud
+    rejects that ON-clause pattern, while these lookups retain support for both
+    legacy substitutions.absence_id links and substitution_absences links.
+    """
     conn = connect_db()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT a.id, a.teacher_id, a.date, a.day,
-                   s.id, s.substitute_teacher_id, s.period,
-                   COALESCE(s.group_label, s.class_name)
-            FROM absences a
-            LEFT JOIN substitutions s
-              ON s.absence_id = a.id
-              OR s.id IN (
-                    SELECT sa.substitution_id
-                    FROM substitution_absences sa
-                    WHERE sa.absence_id = a.id
-              )
-            WHERE a.id=%s
+            SELECT id, teacher_id, date, day
+            FROM absences
+            WHERE id=%s
+            LIMIT 1
         """, (absence_id,))
-        rows = cursor.fetchall()
-        if not rows:
+        absence_row = cursor.fetchone()
+        if not absence_row:
             return None
-        first = rows[0]
+
+        # UNION avoids duplicate rows if both legacy and relationship links exist.
+        cursor.execute("""
+            SELECT
+                s.id AS substitution_id,
+                s.substitute_teacher_id,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS class_name
+            FROM substitutions s
+            WHERE s.absence_id=%s
+
+            UNION
+
+            SELECT
+                s.id AS substitution_id,
+                s.substitute_teacher_id,
+                s.period,
+                COALESCE(s.group_label, s.class_name) AS class_name
+            FROM substitution_absences sa
+            INNER JOIN substitutions s
+                ON s.id=sa.substitution_id
+            WHERE sa.absence_id=%s
+        """, (absence_id, absence_id))
+        substitution_rows = cursor.fetchall()
+
         return {
-            "absence_id": int(first[0]),
-            "teacher_id": int(first[1]),
-            "date": _format_date(first[2]),
-            "day": str(first[3] or ""),
+            "absence_id": int(absence_row[0]),
+            "teacher_id": int(absence_row[1]),
+            "date": _format_date(absence_row[2]),
+            "day": str(absence_row[3] or ""),
             "substitutions": [
-                {"id": int(row[4]), "teacher_id": int(row[5]) if row[5] is not None else None,
-                 "period": row[6], "class_name": str(row[7] or "")}
-                for row in rows if row[4] is not None
+                {
+                    "id": int(row[0]),
+                    "teacher_id": int(row[1]) if row[1] is not None else None,
+                    "period": row[2],
+                    "class_name": str(row[3] or ""),
+                }
+                for row in substitution_rows
             ],
         }
     finally:
@@ -859,3 +884,4 @@ def safe_notification_call(callback, *args, **kwargs) -> None:
         callback(*args, **kwargs)
     except Exception:
         logger.exception("Post-commit Alpha notification hook failed")
+
