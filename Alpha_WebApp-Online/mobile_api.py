@@ -323,18 +323,43 @@ def mobile_register_push_device():
     push_token = payload.get("expoPushToken")
     platform = payload.get("platform", "android")
     device_name = payload.get("deviceName")
-    if (not isinstance(push_token, str)
-            or not (push_token.startswith("ExponentPushToken[") or push_token.startswith("ExpoPushToken["))
-            or len(push_token) > 255):
+    from notifications import is_valid_expo_push_token
+    if not is_valid_expo_push_token(push_token):
         return _json_error("invalid_push_token", "A valid Expo push token is required.", 400)
     if platform not in ("android", "ios"):
         return _json_error("invalid_platform", "The device platform is invalid.", 400)
     if device_name is not None and not isinstance(device_name, str):
         return _json_error("invalid_device_name", "The device name is invalid.", 400)
     try:
-        from notifications import register_push_device
-        register_push_device(g.mobile_user["id"], g.mobile_token_hash, push_token, platform, (device_name or "")[:120])
+        from notifications import (
+            register_push_device,
+            PushDeviceLimitReached,
+        )
+    except Exception:
+        logger.exception("Push notification registration support is unavailable")
+        return _json_error(
+            "push_registration_unavailable",
+            "Push notifications could not be configured on this server.",
+            503,
+        )
+
+    try:
+        register_push_device(
+            g.mobile_user["id"],
+            g.mobile_token_hash,
+            push_token,
+            platform,
+            (device_name or "")[:120],
+        )
         return _json_success({"message": "Push notifications enabled for this device."})
+    except PushDeviceLimitReached:
+        return _json_error(
+            "push_device_limit_reached",
+            "This account already has the maximum of five active push devices.",
+            409,
+        )
+    except ValueError:
+        return _json_error("invalid_push_token", "The push device details are invalid.", 400)
     except Exception:
         logger.exception("Could not register push device for mobile user id %s", g.mobile_user["id"])
         return _json_error("push_registration_failed", "Could not enable push notifications on this device.", 503)
@@ -592,7 +617,7 @@ def _draft_key():
 
 @mobile_api.route("/internal/maintenance/cleanup", methods=["POST"])
 def mobile_maintenance_cleanup():
-    """Remove expired mobile sessions and orphaned substitution drafts.
+    """Remove expired sessions, orphaned drafts, and stale push registrations.
 
     This endpoint is intended for an external scheduler. It deliberately uses
     a dedicated shared secret rather than a mobile bearer token, and fails
@@ -649,18 +674,34 @@ def mobile_maintenance_cleanup():
         """)
         deleted_rate_limits = max(int(cursor.rowcount or 0), 0)
 
+        # Push-device orphan cleanup belongs here, not on every notification.
+        # The session_token_hash and mobile_api_sessions.token_hash indexes
+        # support this join; valid active registrations are retained.
+        cursor.execute("""
+            DELETE d FROM mobile_push_devices d
+            LEFT JOIN mobile_api_sessions s
+              ON s.token_hash = d.session_token_hash
+            WHERE s.id IS NULL
+               OR s.revoked_at IS NOT NULL
+               OR s.expires_at <= UTC_TIMESTAMP()
+        """)
+        deleted_push_devices = max(int(cursor.rowcount or 0), 0)
+
         conn.commit()
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         print(
             "[ALPHA_CLEANUP] SUCCESS"
-            " | sessions_deleted=%d | drafts_deleted=%d | rate_limit_buckets_deleted=%d | duration_ms=%.2f"
-            % (deleted_sessions, deleted_drafts, deleted_rate_limits, duration_ms),
+            " | sessions_deleted=%d | drafts_deleted=%d | rate_limit_buckets_deleted=%d"
+            " | push_devices_deleted=%d | duration_ms=%.2f"
+            % (deleted_sessions, deleted_drafts, deleted_rate_limits,
+               deleted_push_devices, duration_ms),
             flush=True,
         )
         response = _json_success({
             "sessionsDeleted": deleted_sessions,
             "draftsDeleted": deleted_drafts,
             "rateLimitBucketsDeleted": deleted_rate_limits,
+            "pushDevicesDeleted": deleted_push_devices,
             "durationMs": duration_ms,
         })
         response.headers["Cache-Control"] = "no-store"
