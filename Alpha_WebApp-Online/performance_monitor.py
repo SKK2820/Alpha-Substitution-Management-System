@@ -15,6 +15,7 @@ from database import (
     begin_database_request_tracking,
     end_database_request_tracking,
     get_database_pool_metrics,
+    release_unclosed_request_connections,
 )
 
 _WINDOW_LOCK = threading.Lock()
@@ -261,6 +262,13 @@ def install_performance_monitor(app) -> None:
     def _alpha_performance_finish(response):
         if not getattr(g, "_alpha_perf_finished", False):
             try:
+                recovered = release_unclosed_request_connections()
+                if recovered:
+                    print(
+                        "[ALPHA_PERF] DB_LEASES_RECOVERED | pid=%d | count=%d"
+                        % (os.getpid(), recovered),
+                        flush=True,
+                    )
                 response_bytes = response.calculate_content_length()
             except Exception:
                 response_bytes = None
@@ -286,6 +294,13 @@ def install_performance_monitor(app) -> None:
         if getattr(g, "_alpha_perf_finished", False):
             return
         try:
+            recovered = release_unclosed_request_connections()
+            if recovered:
+                print(
+                    "[ALPHA_PERF] DB_LEASES_RECOVERED | pid=%d | count=%d"
+                    % (os.getpid(), recovered),
+                    flush=True,
+                )
             _emit_request_log(500 if error else 0, None)
         except Exception as monitor_error:
             print(
