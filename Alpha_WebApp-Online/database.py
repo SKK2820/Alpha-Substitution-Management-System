@@ -135,6 +135,12 @@ def _database_config(include_database=True):
 # narrower track_database_queries() profiling blocks.
 _DATABASE_QUERY_STATS = ContextVar("database_query_stats", default=())
 
+# Track pooled connections acquired during a Flask request. This catches
+# legacy helpers that exit early before reaching their explicit conn.close().
+_DATABASE_REQUEST_CONNECTIONS = ContextVar(
+    "alpha_database_request_connections", default=None
+)
+
 # One pool per Gunicorn worker process. MySQL Connector's pooled connection
 # close() returns the lease to the pool rather than closing the TCP/TLS session.
 _DATABASE_POOL = None
@@ -213,15 +219,64 @@ def _record_database_stat(key, value=1):
 
 
 def begin_database_request_tracking():
-    """Begin request-wide DB tracking; returns (token, stats) for teardown."""
+    """Begin request telemetry and pooled-connection lease tracking."""
     stats = _new_database_stats()
-    token = _DATABASE_QUERY_STATS.set(_active_stats_stack() + (stats,))
-    return token, stats
+    stats_token = _DATABASE_QUERY_STATS.set(_active_stats_stack() + (stats,))
+    leases_token = _DATABASE_REQUEST_CONNECTIONS.set([])
+    return (stats_token, leases_token), stats
+
+
+def release_unclosed_request_connections():
+    """Return pooled connections still leased when a request is ending.
+
+    Normal helpers continue to close their own connections. This request-level
+    safety net catches exceptions/early returns in legacy helpers without
+    rewriting their SQL, transaction boundaries, or return values.
+    """
+    connections = _DATABASE_REQUEST_CONNECTIONS.get()
+    if not connections:
+        return 0
+
+    recovered = 0
+    for connection in reversed(connections):
+        if getattr(connection, "_released", True):
+            continue
+        try:
+            # A leaked lease may still hold an uncommitted transaction after
+            # an exception. Roll it back before returning the connection.
+            try:
+                connection.rollback()
+            except Exception as rollback_error:
+                print(
+                    "[ALPHA_PERF] DB_LEASE_ROLLBACK_FAILED | pid=%s | error_type=%s"
+                    % (os.getpid(), type(rollback_error).__name__),
+                    flush=True,
+                )
+            connection.close()
+            recovered += 1
+        except Exception as close_error:
+            # _TrackedConnection marks the lease released in its finally block.
+            print(
+                "[ALPHA_PERF] DB_LEASE_RECOVERY_FAILED | pid=%s | error_type=%s"
+                % (os.getpid(), type(close_error).__name__),
+                flush=True,
+            )
+    return recovered
 
 
 def end_database_request_tracking(token):
-    """Restore the previous DB tracking scope."""
-    if token is not None:
+    """Restore request contexts after releasing any remaining pooled leases."""
+    if token is None:
+        return
+    if isinstance(token, tuple) and len(token) == 2:
+        stats_token, leases_token = token
+        try:
+            release_unclosed_request_connections()
+        finally:
+            _DATABASE_REQUEST_CONNECTIONS.reset(leases_token)
+            _DATABASE_QUERY_STATS.reset(stats_token)
+    else:
+        # Compatibility with any older caller retaining the original token.
         _DATABASE_QUERY_STATS.reset(token)
 
 
@@ -488,7 +543,11 @@ def connect_db():
     _record_pool_checkout(elapsed)
     _record_database_stat("connection_count", 1)
     _record_database_stat("connection_seconds", elapsed)
-    return _TrackedConnection(connection)
+    tracked = _TrackedConnection(connection)
+    request_connections = _DATABASE_REQUEST_CONNECTIONS.get()
+    if request_connections is not None:
+        request_connections.append(tracked)
+    return tracked
 
 def create_database():
     config = _database_config(include_database=False)
