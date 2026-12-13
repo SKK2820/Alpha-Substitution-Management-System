@@ -11,9 +11,7 @@ import hmac
 import json
 import logging
 import secrets
-import threading
 import time
-from collections import defaultdict, deque
 from datetime import date, datetime, timedelta, timezone
 import os
 from functools import wraps
@@ -27,15 +25,8 @@ logger = logging.getLogger(__name__)
 mobile_api = Blueprint("mobile_api", __name__, url_prefix="/api/mobile")
 
 SESSION_HOURS = 8
-LOGIN_WINDOW_SECONDS = 15 * 60
-MAX_FAILED_LOGINS = 10
 MAX_USERNAME_LENGTH = 150
 MAX_PASSWORD_LENGTH = 1024
-
-# Lightweight per-process throttle. This is useful for local development. A
-# shared rate limiter should be configured before exposing the API publicly.
-_failed_login_attempts: dict[str, deque[float]] = defaultdict(deque)
-_failed_login_lock = threading.Lock()
 
 
 def _json_error(code: str, message: str, status: int):
@@ -53,39 +44,6 @@ def _json_success(data: dict, status: int = 200):
     response.status_code = status
     response.headers["Cache-Control"] = "no-store"
     return response
-
-
-def _client_key(username: str) -> str:
-    # Do not retain raw usernames in the limiter's in-memory key.
-    remote = request.remote_addr or "unknown"
-    normalized = username.strip().casefold()
-    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
-    return f"{remote}:{digest}"
-
-
-def _is_rate_limited(key: str) -> bool:
-    now = time.monotonic()
-    cutoff = now - LOGIN_WINDOW_SECONDS
-    with _failed_login_lock:
-        attempts = _failed_login_attempts[key]
-        while attempts and attempts[0] < cutoff:
-            attempts.popleft()
-        return len(attempts) >= MAX_FAILED_LOGINS
-
-
-def _record_failed_login(key: str) -> None:
-    now = time.monotonic()
-    cutoff = now - LOGIN_WINDOW_SECONDS
-    with _failed_login_lock:
-        attempts = _failed_login_attempts[key]
-        while attempts and attempts[0] < cutoff:
-            attempts.popleft()
-        attempts.append(now)
-
-
-def _clear_failed_logins(key: str) -> None:
-    with _failed_login_lock:
-        _failed_login_attempts.pop(key, None)
 
 
 def _date_text(value) -> str:
@@ -252,17 +210,19 @@ def mobile_login():
             "invalid_request", "Enter a valid username and password.", 400
         )
 
-    throttle_key = _client_key(username)
-    if _is_rate_limited(throttle_key):
-        return _json_error(
-            "too_many_attempts",
-            "Too many unsuccessful sign-in attempts. Please try again in 15 minutes.",
-            429,
-        )
-
+    from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
     try:
+        if not check_auth_rate_limit("account-login", username, subject_limit=10, ip_limit=120):
+            return _json_error(
+                "too_many_attempts",
+                "Too many unsuccessful sign-in attempts. Please try again in 15 minutes.",
+                429,
+            )
         # Reuse Alpha's existing password verification and legacy-hash upgrade.
         user = login_user(username, password)
+    except RateLimitStoreUnavailable:
+        logger.exception("Shared mobile login rate limiter unavailable")
+        return _json_error("authentication_unavailable", "The authentication service is temporarily unavailable.", 503)
     except Exception:
         logger.exception("Mobile login failed because the user store was unavailable")
         return _json_error(
@@ -272,21 +232,22 @@ def mobile_login():
         )
 
     if not user or len(user) < 4 or user[2] not in ("admin", "teacher"):
-        _record_failed_login(throttle_key)
         return _json_error(
             "invalid_credentials", "Invalid username or password.", 401
         )
 
     user_id, stored_username, role, teacher_id = user[:4]
     if role == "teacher" and teacher_id is None:
-        _record_failed_login(throttle_key)
         return _json_error(
             "account_not_configured",
             "This staff account is not linked to a teacher profile. Please contact the administrator.",
             403,
         )
 
-    _clear_failed_logins(throttle_key)
+    try:
+        clear_auth_rate_limit("account-login", username, clear_ip=True)
+    except RateLimitStoreUnavailable:
+        logger.exception("Could not reset successful mobile login rate-limit counters")
 
     raw_token = secrets.token_urlsafe(48)
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -682,17 +643,24 @@ def mobile_maintenance_cleanup():
         )
         deleted_drafts = max(int(cursor.rowcount or 0), 0)
 
+        cursor.execute("""
+            DELETE FROM auth_rate_limits
+            WHERE updated_at <= UTC_TIMESTAMP() - INTERVAL 1 DAY
+        """)
+        deleted_rate_limits = max(int(cursor.rowcount or 0), 0)
+
         conn.commit()
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         print(
             "[ALPHA_CLEANUP] SUCCESS"
-            " | sessions_deleted=%d | drafts_deleted=%d | duration_ms=%.2f"
-            % (deleted_sessions, deleted_drafts, duration_ms),
+            " | sessions_deleted=%d | drafts_deleted=%d | rate_limit_buckets_deleted=%d | duration_ms=%.2f"
+            % (deleted_sessions, deleted_drafts, deleted_rate_limits, duration_ms),
             flush=True,
         )
         response = _json_success({
             "sessionsDeleted": deleted_sessions,
             "draftsDeleted": deleted_drafts,
+            "rateLimitBucketsDeleted": deleted_rate_limits,
             "durationMs": duration_ms,
         })
         response.headers["Cache-Control"] = "no-store"
@@ -1235,13 +1203,15 @@ def mobile_admin_teachers():
             return _json_error("invalid_timetable", "Enter all five weekdays with nine periods each.", 400)
         if not isinstance(classes, list) or any(not isinstance(value, str) or value not in ADMIN_CLASSES for value in classes):
             return _json_error("invalid_classes", "One or more selected classes are invalid.", 400)
-        add_teacher(name, subject, contact, parsed_timetable, list(dict.fromkeys(classes)))
+        initial_username, initial_password = add_teacher(
+            name, subject, contact, parsed_timetable, list(dict.fromkeys(classes))
+        )
         from notifications import notify_account_created_by_name, safe_notification_call
         safe_notification_call(notify_account_created_by_name, name)
         return _json_success({
             "message": "Teacher added successfully.",
-            "initialUsername": _teacher_username_from_name(name),
-            "initialPassword": "teacher@123",
+            "initialUsername": initial_username,
+            "initialPassword": initial_password,
         }, 201)
     except ValueError as error:
         return _json_error("teacher_validation_failed", str(error), 409)
@@ -1568,17 +1538,35 @@ def mobile_change_own_password():
     confirm_password = payload.get("confirmPassword")
     if not all(isinstance(value, str) and value for value in (current_password, new_password, confirm_password)):
         return _json_error("password_fields_required", "Enter your current password and both new-password fields.", 400)
+    if any(len(value) > MAX_PASSWORD_LENGTH for value in (current_password, new_password, confirm_password)):
+        return _json_error("password_too_long", "Passwords must be 1024 characters or fewer.", 400)
+    from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
+    try:
+        if not check_auth_rate_limit("user-password-change", str(g.mobile_user["id"]), subject_limit=5, ip_limit=60):
+            return _json_error("too_many_attempts", "Too many password-change attempts. Please try again in 15 minutes.", 429)
+    except RateLimitStoreUnavailable:
+        return _json_error("authentication_unavailable", "The authentication service is temporarily unavailable.", 503)
     if new_password != confirm_password:
         return _json_error("password_mismatch", "The new passwords do not match.", 400)
     try:
-        from database import login_user, update_user_password
+        from database import login_user, update_user_password, validate_new_password
+        validate_new_password(new_password)
         user = login_user(g.mobile_user["username"], current_password)
         if user is None:
             return _json_error("incorrect_current_password", "Your current password is incorrect.", 401)
-        update_user_password(g.mobile_user["id"], new_password)
+        update_user_password(
+            g.mobile_user["id"], new_password,
+            keep_session_token_hash=g.mobile_token_hash,
+        )
+        try:
+            clear_auth_rate_limit("user-password-change", str(g.mobile_user["id"]))
+        except RateLimitStoreUnavailable:
+            logger.exception("Could not clear successful password-change rate-limit counter")
         from notifications import notify_password_changed, safe_notification_call
         safe_notification_call(notify_password_changed, g.mobile_user["id"], g.mobile_user["role"])
         return _json_success({"message": "Your login password has been changed successfully."})
+    except ValueError as error:
+        return _json_error("password_policy_failed", str(error), 400)
     except Exception:
         logger.exception("Mobile own-password change failed for user id %s", g.mobile_user["id"])
         return _json_error("password_change_failed", "Could not change your password. Please try again.", 503)
@@ -1596,16 +1584,31 @@ def mobile_change_staff_password():
     confirm_password = payload.get("confirmPassword")
     if not all(isinstance(value, str) and value for value in (current_password, new_password, confirm_password)):
         return _json_error("password_fields_required", "Enter the current staff password and both new-password fields.", 400)
+    if any(len(value) > MAX_PASSWORD_LENGTH for value in (current_password, new_password, confirm_password)):
+        return _json_error("password_too_long", "Passwords must be 1024 characters or fewer.", 400)
+    from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
+    try:
+        if not check_auth_rate_limit("staff-password-change", str(g.mobile_user["id"]), subject_limit=5, ip_limit=60):
+            return _json_error("too_many_attempts", "Too many staff-password change attempts. Please try again in 15 minutes.", 429)
+    except RateLimitStoreUnavailable:
+        return _json_error("authentication_unavailable", "The authentication service is temporarily unavailable.", 503)
     if new_password != confirm_password:
         return _json_error("password_mismatch", "The new passwords do not match.", 400)
     try:
-        from database import verify_staff_password, update_staff_password
+        from database import verify_staff_password, update_staff_password, validate_new_password
+        validate_new_password(new_password)
         if not verify_staff_password(current_password):
             return _json_error("incorrect_current_staff_password", "The current staff password is incorrect.", 401)
         update_staff_password(new_password)
+        try:
+            clear_auth_rate_limit("staff-password-change", str(g.mobile_user["id"]))
+        except RateLimitStoreUnavailable:
+            logger.exception("Could not clear successful staff-password rate-limit counter")
         from notifications import notify_staff_password_changed, safe_notification_call
         safe_notification_call(notify_staff_password_changed, g.mobile_user["id"])
         return _json_success({"message": "The shared staff password has been changed successfully."})
+    except ValueError as error:
+        return _json_error("password_policy_failed", str(error), 400)
     except Exception:
         logger.exception("Mobile staff-password change failed for admin id %s", g.mobile_user["id"])
         return _json_error("staff_password_change_failed", "Could not change the shared staff password.", 503)
@@ -1754,22 +1757,29 @@ def mobile_teacher_today_substitutions():
     if not isinstance(staff_password, str) or not staff_password:
         return _json_error("staff_password_required", "Enter the shared staff password to continue.", 400)
 
-    throttle_key = _client_key(f"staff-today:{_mobile_teacher_id()}")
-    if _is_rate_limited(throttle_key):
-        return _json_error(
-            "too_many_attempts",
-            "Too many incorrect staff-password attempts. Please try again in 15 minutes.",
-            429,
-        )
+    if len(staff_password) > MAX_PASSWORD_LENGTH:
+        return _json_error("invalid_staff_password", "The staff password is too long.", 400)
 
+    from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
     try:
+        if not check_auth_rate_limit(
+            "staff-shared-password", str(g.mobile_user["id"]),
+            subject_limit=10, ip_limit=120,
+        ):
+            return _json_error(
+                "too_many_attempts",
+                "Too many incorrect staff-password attempts. Please try again in 15 minutes.",
+                429,
+            )
         from database import get_today_substitutions, verify_staff_password
 
         if not verify_staff_password(staff_password):
-            _record_failed_login(throttle_key)
             return _json_error("incorrect_staff_password", "The shared staff password is incorrect.", 401)
 
-        _clear_failed_logins(throttle_key)
+        try:
+            clear_auth_rate_limit("staff-shared-password", str(g.mobile_user["id"]))
+        except RateLimitStoreUnavailable:
+            logger.exception("Could not clear successful mobile staff-password rate-limit counter")
         today = datetime.now().date().isoformat()
         rows = get_today_substitutions(today)
         substitutions = [
@@ -1786,6 +1796,9 @@ def mobile_teacher_today_substitutions():
             "substitutions": substitutions,
             "totalCount": len(substitutions),
         })
+    except RateLimitStoreUnavailable:
+        logger.exception("Shared mobile staff-password rate limiter unavailable")
+        return _json_error("authentication_unavailable", "The authentication service is temporarily unavailable.", 503)
     except Exception:
         logger.exception("Could not verify staff password or load today's substitutions for teacher id %s", g.mobile_user.get("teacher_id"))
         return _json_error(
