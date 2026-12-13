@@ -4,6 +4,7 @@ import os
 import re
 import time
 import threading
+import secrets
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -923,6 +924,10 @@ def verify_password(stored, supplied):
     if str(stored).startswith(_HASH_PREFIXES):
         return check_password_hash(stored, supplied), False
 
+    # Legacy plaintext rows are still supported during the migration window.
+    # Run the same PBKDF2 cost as an unknown username before comparing them so
+    # timing does not reveal whether a username has a legacy-format password.
+    check_password_hash(_DUMMY_PASSWORD_HASH, supplied)
     legacy_ok = hmac.compare_digest(
         str(stored).encode("utf-8"),
         str(supplied).encode("utf-8")
@@ -930,24 +935,65 @@ def verify_password(stored, supplied):
     return legacy_ok, legacy_ok
 
 
-def update_user_password(
-        user_id,
-        new_password):
+def validate_new_password(password):
+    """Enforce the backend password policy for newly selected passwords."""
+    if not isinstance(password, str):
+        raise ValueError("Password must be text.")
+    if len(password) > 1024:
+        raise ValueError("Password must be 1024 characters or fewer.")
+    if sum(not character.isspace() for character in password) < 10:
+        raise ValueError("Password must contain at least 10 non-whitespace characters.")
+    if password.strip().casefold() in {"teacher@123", "password", "password123", "1234567890"}:
+        raise ValueError("Choose a password that is not a common or default password.")
+    return password
+
+
+# A fixed-cost dummy hash makes unknown usernames take a password-hash
+# verification path too, reducing username-enumeration timing differences.
+_DUMMY_PASSWORD_HASH = generate_password_hash(
+    "alpha-invalid-user-dummy-password",
+    method="pbkdf2:sha256",
+)
+
+
+def update_user_password(user_id, new_password, keep_session_token_hash=None):
+    """Update a user's password and revoke their other mobile sessions."""
+    validate_new_password(new_password)
     conn = connect_db()
     c = conn.cursor()
-    c.execute(
-        """
-        UPDATE users
-        SET password=%s
-        WHERE id=%s
-        """,
-        (
-            hash_password(new_password),
-            user_id
+    try:
+        c.execute(
+            "UPDATE users SET password=%s, session_version=COALESCE(session_version, 0)+1 WHERE id=%s",
+            (hash_password(new_password), user_id),
         )
-    )
-    conn.commit()
-    conn.close()
+        if c.rowcount != 1:
+            raise ValueError("The user account could not be found.")
+
+        if keep_session_token_hash:
+            c.execute(
+                """
+                UPDATE mobile_api_sessions
+                SET revoked_at=UTC_TIMESTAMP()
+                WHERE user_id=%s AND revoked_at IS NULL AND token_hash<>%s
+                """,
+                (user_id, keep_session_token_hash),
+            )
+        else:
+            c.execute(
+                """
+                UPDATE mobile_api_sessions
+                SET revoked_at=UTC_TIMESTAMP()
+                WHERE user_id=%s AND revoked_at IS NULL
+                """,
+                (user_id,),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
 
 def add_teacher_classes(
         teacher_id,
@@ -1102,57 +1148,66 @@ def get_absences_report_by_date_range(start_date, end_date):
 
 
 def update_admin_password(new_password):
+    validate_new_password(new_password)
     conn = connect_db()
     c = conn.cursor()
-    c.execute(
-        """
-        UPDATE users
-        SET password=%s
-        WHERE username='admin'
-        """,
-        (
-            hash_password(new_password),
+    try:
+        c.execute("SELECT id FROM users WHERE username='admin' LIMIT 1")
+        row = c.fetchone()
+        if row is None:
+            raise ValueError("The administrator account could not be found.")
+        admin_id = row[0]
+        c.execute(
+            "UPDATE users SET password=%s, session_version=COALESCE(session_version, 0)+1 WHERE id=%s",
+            (hash_password(new_password), admin_id),
         )
-    )
-    conn.commit()
-    conn.close()
+        c.execute(
+            """
+            UPDATE mobile_api_sessions
+            SET revoked_at=UTC_TIMESTAMP()
+            WHERE user_id=%s AND revoked_at IS NULL
+            """,
+            (admin_id,),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
+
 
 def update_staff_password(new_password):
+    validate_new_password(new_password)
     conn = connect_db()
     c = conn.cursor()
-    c.execute(
-        """
-        UPDATE settings
-        SET staff_password=%s
-        WHERE id=1
-        """,
-        (
-            hash_password(new_password),
+    try:
+        c.execute(
+            "UPDATE settings SET staff_password=%s WHERE id=1",
+            (hash_password(new_password),),
         )
-    )
-    conn.commit()
-    conn.close()
+        if c.rowcount == 0:
+            raise ValueError("The shared staff password setting could not be found.")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.close()
+        conn.close()
+
 
 def get_staff_password():
-
     conn = connect_db()
     c = conn.cursor()
-
-    c.execute(
-        """
-        SELECT staff_password
-
-        FROM settings
-
-        WHERE id=1
-        """
-    )
-
-    password = c.fetchone()[0]
-
-    conn.close()
-
-    return password
+    try:
+        c.execute("SELECT staff_password FROM settings WHERE id=1")
+        row = c.fetchone()
+        return row[0] if row else None
+    finally:
+        c.close()
+        conn.close()
 
 
 def verify_staff_password(supplied):
@@ -1193,9 +1248,26 @@ def verify_staff_password(supplied):
         conn.close()
 
 
+def get_user_session_version(user_id):
+    conn = connect_db()
+    c = conn.cursor()
+    try:
+        c.execute("SELECT session_version FROM users WHERE id=%s", (user_id,))
+        row = c.fetchone()
+        return int(row[0]) if row is not None else None
+    finally:
+        c.close()
+        conn.close()
+
+
 def login_user(
         username,
         password):
+    # Keep this central guard even when callers already validate request data.
+    if not isinstance(username, str) or not username or len(username) > 150:
+        return None
+    if not isinstance(password, str) or not password or len(password) > 1024:
+        return None
     conn = connect_db()
     c = conn.cursor()
     try:
@@ -1206,7 +1278,8 @@ def login_user(
             username,
             role,
             teacher_id,
-            password
+            password,
+            session_version
             FROM users
             WHERE
             username=%s
@@ -1218,6 +1291,8 @@ def login_user(
         row = c.fetchone()
 
         if row is None:
+            # Match the expensive password-verification path for existing users.
+            check_password_hash(_DUMMY_PASSWORD_HASH, password or "")
             return None
 
         valid, needs_upgrade = verify_password(row[4], password)
@@ -1242,7 +1317,9 @@ def login_user(
                 conn.rollback()
                 _log.exception("Could not upgrade password hash for user id %s", row[0])
 
-        return tuple(row[:4])
+        # Preserve the public login_user tuple contract while exposing the
+        # session version as the fifth field (never return the password hash).
+        return (row[0], row[1], row[2], row[3], int(row[5] or 0))
     finally:
         conn.close()
 
@@ -2620,9 +2697,40 @@ def get_teacher_timetable(teacher_id):
     return timetable
 
 def delete_teacher(teacher_id):
+    """Delete a teacher and revoke every account/device credential linked to them.
+
+    Historical mobile notifications are intentionally retained.
+    """
     conn = connect_db()
     c = conn.cursor()
     try:
+        c.execute("SELECT id FROM users WHERE teacher_id=%s", (teacher_id,))
+        user_ids = [int(row[0]) for row in c.fetchall()]
+
+        if user_ids:
+            placeholders = ",".join(["%s"] * len(user_ids))
+            params = tuple(user_ids)
+            c.execute(
+                f"""UPDATE mobile_api_sessions
+                    SET revoked_at=UTC_TIMESTAMP()
+                    WHERE user_id IN ({placeholders}) AND revoked_at IS NULL""",
+                params,
+            )
+            c.execute(
+                f"DELETE FROM mobile_push_devices WHERE user_id IN ({placeholders})",
+                params,
+            )
+            c.execute(
+                f"DELETE FROM mobile_substitution_drafts WHERE user_id IN ({placeholders})",
+                params,
+            )
+            # Keep mobile_notifications as historical records, per the portal's
+            # notification-retention requirement.
+            c.execute(
+                f"DELETE FROM users WHERE id IN ({placeholders})",
+                params,
+            )
+
         c.execute("DELETE FROM timetable WHERE teacher_id=%s", (teacher_id,))
         c.execute("DELETE FROM absences WHERE teacher_id=%s", (teacher_id,))
         c.execute("DELETE FROM substitutions WHERE substitute_teacher_id=%s", (teacher_id,))
@@ -3022,7 +3130,8 @@ def add_teacher(
                 f"Teacher '{name}' already exists in the system."
             )
 
-        password = hash_password("teacher@123")
+        initial_password = secrets.token_urlsafe(12)
+        password = hash_password(initial_password)
         role = "teacher"
 
         # Create user account
@@ -3102,6 +3211,7 @@ def add_teacher(
             )
 
         conn.commit()
+        return username, initial_password
 
     except Exception as e:
 
