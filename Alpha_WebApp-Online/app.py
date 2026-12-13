@@ -6,9 +6,11 @@ import time
 from datetime import date
 from mysql.connector import IntegrityError
 from datetime import datetime
-from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session)
+from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session,abort)
+from werkzeug.middleware.proxy_fix import ProxyFix
+from html import escape as html_escape
 from performance_monitor import install_performance_monitor
-from database import connect_db, get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
+from database import connect_db, get_absences_by_date, fetch_only_today_substitutions,search_upcoming_substitutions,fetch_upcoming_substitutions,search_previous_substitutions,search_upcoming_absences,fetch_upcoming_absences,search_previous_absences,update_teacher_full,get_teacher_name,get_dashboard_stats,generate_substitution_candidates,search_today_substitutions_with_absent_teacher,insert_substitutions_batch, get_teacher_classes ,get_all_absences_report,get_all_substitutions_report, update_user_password, update_admin_password, update_staff_password, get_staff_password, verify_staff_password, validate_new_password, get_today_substitutions ,get_my_absences, get_my_substitutions, get_teacher_full_timetable, get_teacher_details, login_user ,create_database,initialize_database ,add_teacher, search_substitutions ,search_teachers,search_absences ,count_teachers,count_absences_today,count_substitutions_today_dashboard, count_unavailable_substitutions ,count_absent_teachers,fetch_substitutions,absence_exists, delete_absence, fetch_absences ,record_absence , get_teacher_id, fetch_all_teachers,update_timetable,get_full_timetable,delete_teacher, get_teacher_timetable ,get_teacher_names,update_teacher,get_teacher,update_substitution_teacher as save_substitution_teacher, track_database_queries
 from reportlab.platypus import (SimpleDocTemplate,Table,TableStyle,Paragraph,Spacer)
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
@@ -25,6 +27,12 @@ create_database()
 initialize_database()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # Reject oversized request bodies.
+if os.environ.get("RENDER", "").strip().lower() == "true":
+    # Trust only the forwarded scheme from Render's proxy. Client IP bucketing
+    # uses the platform-provided CF-Connecting-IP header in security.py rather
+    # than guessing how many proxies are present in X-Forwarded-For.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
 
 # Request-wide API, database and response-time monitoring for Render logs.
 install_performance_monitor(app)
@@ -52,7 +60,7 @@ app.secret_key = load_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 # Render sets RENDER=true; only send the login cookie over HTTPS there
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("RENDER") == "true"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("RENDER", "").strip().lower() == "true"
 
 
 # Additive mobile JSON API. The API authenticates bearer tokens itself;
@@ -65,6 +73,8 @@ initialize_mobile_api()
 # existing substitution and teacher data tables.
 from notifications import initialize_notifications
 initialize_notifications()
+from security import initialize_auth_rate_limits
+initialize_auth_rate_limits()
 
 
 # ---------------------------------------------------------------
@@ -109,6 +119,25 @@ def enforce_access_control():
     role = session.get("role")
 
     if role is None:
+        return redirect(url_for("login_page"))
+
+    # Flask's signed cookie is otherwise valid until its signature expires.
+    # Compare a database version on every authenticated web request so
+    # password changes and account deletion invalidate older browser cookies.
+    user_id = session.get("user_id")
+    session_version = session.get("session_version")
+    if user_id is None or session_version is None:
+        session.clear()
+        return redirect(url_for("login_page"))
+    try:
+        from database import get_user_session_version
+        current_version = get_user_session_version(user_id)
+    except Exception:
+        app.logger.exception("Could not validate the web-session version")
+        abort(503)
+    if current_version is None or int(current_version) != int(session_version):
+        session.clear()
+        flash("Your session is no longer valid. Please sign in again.", "warning")
         return redirect(url_for("login_page"))
 
     if role == "admin":
@@ -572,71 +601,65 @@ def finalize_substitutions():
 
 @app.route("/", methods=["GET", "POST"])
 def login_page():
-
-    # Already logged in?
     if "role" in session:
-
-        if session["role"] == "admin":
-
-            return redirect(
-                url_for(
-                    "home"
-                )
-            )
-
-        else:
-
-            return redirect(
-                url_for(
-                    "teacher_dashboard"
-                )
-            )
+        return redirect(url_for("home" if session["role"] == "admin" else "teacher_dashboard"))
 
     if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        if not username or not password or len(username) > 150 or len(password) > 1024:
+            flash("Enter a valid username and password.", "danger")
+            return render_template("login.html")
 
-        username = request.form["username"]
-
-        password = request.form["password"]
-
-        user = login_user(
-            username,
-            password
-        )
+        from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
+        try:
+            if not check_auth_rate_limit("account-login", username, subject_limit=10, ip_limit=120):
+                flash("Too many sign-in attempts. Please try again in 15 minutes.", "danger")
+                return render_template("login.html"), 429
+            user = login_user(username, password)
+        except RateLimitStoreUnavailable:
+            app.logger.exception("Shared login rate limiter unavailable")
+            flash("The authentication service is temporarily unavailable. Please try again.", "danger")
+            return render_template("login.html"), 503
+        except Exception:
+            app.logger.exception("Web login failed because the user store was unavailable")
+            flash("The authentication service is temporarily unavailable. Please try again.", "danger")
+            return render_template("login.html"), 503
 
         if user:
-
+            try:
+                clear_auth_rate_limit("account-login", username, clear_ip=True)
+            except RateLimitStoreUnavailable:
+                app.logger.exception("Could not reset successful login rate-limit counters")
+            session.clear()
             session["user_id"] = user[0]
-
             session["username"] = user[1]
-
             session["role"] = user[2]
-
             session["teacher_id"] = user[3]
+            session["session_version"] = int(user[4])
+            return redirect(url_for("home" if user[2] == "admin" else "teacher_dashboard"))
 
-            if user[2] == "admin":
+        flash("Invalid username or password!", "danger")
 
-                return redirect(
-                    url_for(
-                        "home"
-                    )
-                )
+    return render_template("login.html")
 
-            else:
+def _web_password_change_allowed(scope, subject):
+    from security import check_auth_rate_limit, RateLimitStoreUnavailable
+    try:
+        return check_auth_rate_limit(scope, str(subject), subject_limit=5, ip_limit=60)
+    except RateLimitStoreUnavailable:
+        app.logger.exception("Shared password-change rate limiter unavailable")
+        return None
 
-                return redirect(
-                    url_for(
-                        "teacher_dashboard"
-                    )
-                )
 
-        flash(
-            "Invalid username or password!",
-            "danger"
-        )
+def _web_password_is_valid(password):
+    try:
+        validate_new_password(password)
+        return True
+    except ValueError as error:
+        flash(str(error), "danger")
+        return False
 
-    return render_template(
-        "login.html"
-    )
 
 @app.route(
     "/change_admin_password",
@@ -674,6 +697,16 @@ def change_admin_password():
             "confirm_password"
         ]
 
+        if not isinstance(current_password, str) or len(current_password) > 1024:
+            flash("Enter a valid current password.", "danger")
+            return render_template("change_password.html")
+        allowed = _web_password_change_allowed("user-password-change", session.get("user_id", "admin"))
+        if allowed is None:
+            flash("The password service is temporarily unavailable. Please try again.", "danger")
+            return render_template("change_password.html"), 503
+        if not allowed:
+            flash("Too many password-change attempts. Please try again in 15 minutes.", "danger")
+            return render_template("change_password.html"), 429
         user = login_user(
             "admin",
             current_password
@@ -693,24 +726,25 @@ def change_admin_password():
                 "danger"
             )
 
+        elif not _web_password_is_valid(new_password):
+            pass
+
         else:
 
             update_admin_password(
                 new_password
             )
+            from security import clear_auth_rate_limit, RateLimitStoreUnavailable
+            try:
+                clear_auth_rate_limit("user-password-change", str(session.get("user_id", "admin")))
+            except RateLimitStoreUnavailable:
+                app.logger.exception("Could not clear admin password-change rate limit")
             from notifications import notify_password_changed, safe_notification_call
             safe_notification_call(notify_password_changed, session.get("user_id"), "admin")
 
-            flash(
-                "Admin password changed successfully!",
-                "success"
-            )
-
-            return redirect(
-                url_for(
-                    "home"
-                )
-            )
+            session.clear()
+            flash("Admin password changed successfully. Please sign in again.", "success")
+            return redirect(url_for("login_page"))
 
     return render_template(
         "change_password.html"
@@ -1247,10 +1281,18 @@ def change_password():
             "confirm_password"
         ]
 
+        if not isinstance(current_password, str) or len(current_password) > 1024:
+            flash("Enter a valid current password.", "danger")
+            return render_template("change_password.html")
+        allowed = _web_password_change_allowed("user-password-change", session.get("user_id", "unknown"))
+        if allowed is None:
+            flash("The password service is temporarily unavailable. Please try again.", "danger")
+            return render_template("change_password.html"), 503
+        if not allowed:
+            flash("Too many password-change attempts. Please try again in 15 minutes.", "danger")
+            return render_template("change_password.html"), 429
         user = login_user(
-
             session["username"],
-
             current_password
         )
 
@@ -1268,37 +1310,26 @@ def change_password():
                 "danger"
             )
 
+        elif not _web_password_is_valid(new_password):
+            pass
+
         else:
 
             update_user_password(
-
                 session["user_id"],
-
                 new_password
             )
+            from security import clear_auth_rate_limit, RateLimitStoreUnavailable
+            try:
+                clear_auth_rate_limit("user-password-change", str(session.get("user_id", "unknown")))
+            except RateLimitStoreUnavailable:
+                app.logger.exception("Could not clear user password-change rate limit")
             from notifications import notify_password_changed, safe_notification_call
             safe_notification_call(notify_password_changed, session.get("user_id"), session.get("role", "teacher"))
 
-            flash(
-                "Password changed successfully!",
-                "success"
-            )
-
-            if session["role"] == "admin":
-
-                return redirect(
-                    url_for(
-                        "home"
-                    )
-                )
-
-            else:
-
-                return redirect(
-                    url_for(
-                        "teacher_dashboard"
-                    )
-                )
+            session.clear()
+            flash("Password changed successfully. Please sign in again.", "success")
+            return redirect(url_for("login_page"))
 
     return render_template(
         "change_password.html"
@@ -1309,67 +1340,49 @@ def change_password():
     methods=["GET", "POST"]
 )
 def change_staff_password():
-
     if "role" not in session:
-
-        return redirect(
-            url_for(
-                "login_page"
-            )
-        )
-
+        return redirect(url_for("login_page"))
     if session["role"] != "admin":
-
-        return redirect(
-            url_for(
-                "teacher_dashboard"
-            )
-        )
+        return redirect(url_for("teacher_dashboard"))
 
     if request.method == "POST":
+        current_password = request.form.get("current_password") or ""
+        new_password = request.form.get("new_password") or ""
+        confirm_password = request.form.get("confirm_password") or ""
 
-        current_password = request.form["current_password"]
+        if not current_password or len(current_password) > 1024:
+            flash("Enter a valid current staff password.", "danger")
+            return render_template("change_password.html")
 
-        new_password = request.form["new_password"]
-
-        confirm_password = request.form["confirm_password"]
+        allowed = _web_password_change_allowed("staff-password-change", session.get("user_id", "admin"))
+        if allowed is None:
+            flash("The password service is temporarily unavailable. Please try again.", "danger")
+            return render_template("change_password.html"), 503
+        if not allowed:
+            flash("Too many staff-password change attempts. Please try again in 15 minutes.", "danger")
+            return render_template("change_password.html"), 429
 
         if not verify_staff_password(current_password):
-
-            flash(
-                "Current staff password is incorrect!",
-                "danger"
-            )
-
+            flash("Current staff password is incorrect!", "danger")
         elif new_password != confirm_password:
-
-            flash(
-                "Passwords do not match!",
-                "danger"
-            )
-
+            flash("Passwords do not match!", "danger")
+        elif not _web_password_is_valid(new_password):
+            pass
         else:
-
-            update_staff_password(
-                new_password
-            )
+            update_staff_password(new_password)
+            from security import clear_auth_rate_limit, RateLimitStoreUnavailable
+            try:
+                clear_auth_rate_limit("staff-password-change", str(session.get("user_id", "admin")))
+            except RateLimitStoreUnavailable:
+                app.logger.exception("Could not clear staff-password change rate limit")
             from notifications import notify_staff_password_changed, safe_notification_call
             safe_notification_call(notify_staff_password_changed, session.get("user_id"))
+            session.pop("staff_verified", None)
+            session.pop("staff_password_hash", None)
+            flash("Staff password changed successfully!", "success")
+            return redirect(url_for("home"))
 
-            flash(
-                "Staff password changed successfully!",
-                "success"
-            )
-
-            return redirect(
-                url_for(
-                    "home"
-                )
-            )
-
-    return render_template(
-        "change_password.html"
-    )
+    return render_template("change_password.html")
 
 @app.route("/upcoming_absences")
 def upcoming_absences():
@@ -1448,13 +1461,14 @@ def today_substitutions():
             )
         )
 
-    if session["role"] != "admin" and not session.get("staff_verified"):
-
-        return redirect(
-            url_for(
-                "staff_password"
-            )
-        )
+    if session["role"] != "admin":
+        verified_hash = session.get("staff_password_hash")
+        current_hash = get_staff_password()
+        if (not session.get("staff_verified") or not verified_hash
+                or not current_hash or not hmac.compare_digest(str(verified_hash), str(current_hash))):
+            session.pop("staff_verified", None)
+            session.pop("staff_password_hash", None)
+            return redirect(url_for("staff_password"))
 
     today = datetime.today().strftime(
         "%Y-%m-%d"
@@ -1489,11 +1503,34 @@ def staff_password():
 
     if request.method == "POST":
 
-        password = request.form["password"]
+        password = request.form.get("password") or ""
+        if not password or len(password) > 1024:
+            flash("Enter a valid staff password.", "danger")
+            return render_template("staff_password.html")
+        from security import check_auth_rate_limit, clear_auth_rate_limit, RateLimitStoreUnavailable
+        try:
+            # Scope attempts to this authenticated staff account and IP, with a
+            # broader IP ceiling. This avoids one teacher locking out everyone
+            # sharing the school's network address.
+            allowed = check_auth_rate_limit(
+                "staff-shared-password", str(session["user_id"]),
+                subject_limit=10, ip_limit=120,
+            )
+        except RateLimitStoreUnavailable:
+            app.logger.exception("Shared staff-password rate limiter unavailable")
+            flash("The authentication service is temporarily unavailable.", "danger")
+            return render_template("staff_password.html"), 503
+        if not allowed:
+            flash("Too many incorrect attempts. Please try again in 15 minutes.", "danger")
+            return render_template("staff_password.html"), 429
 
         if verify_staff_password(password):
-
+            try:
+                clear_auth_rate_limit("staff-shared-password", str(session["user_id"]))
+            except RateLimitStoreUnavailable:
+                app.logger.exception("Could not reset staff-password rate limit")
             session["staff_verified"] = True
+            session["staff_password_hash"] = get_staff_password()
 
             return redirect(
         url_for(
@@ -2101,7 +2138,10 @@ def add_teacher_page():
             timetable.append([day] + periods)
 
         try:
-            add_teacher(
+            # Complete the count query before creating the account so a later
+            # dashboard-count failure cannot hide the generated initial password.
+            existing_teacher_count = count_teachers()
+            initial_username, initial_password = add_teacher(
                 name,
                 subject,
                 contact,
@@ -2111,12 +2151,24 @@ def add_teacher_page():
             from notifications import notify_account_created_by_name, safe_notification_call
             safe_notification_call(notify_account_created_by_name, name)
 
-            flash(
-                "Teacher added successfully!",
-                "success"
-            )
-
-            return redirect(url_for("add_teacher_page"))
+            # Render the one-time credentials directly in this HTTPS response.
+            # Do not flash them: Flask's default session is a signed client-side
+            # cookie, not an encrypted secret store.
+            num_columns = 4
+            rows_per_column = math.ceil(len(classes) / num_columns)
+            class_columns = [
+                classes[i:i + rows_per_column]
+                for i in range(0, len(classes), rows_per_column)
+            ]
+            return render_template(
+                "add_teacher.html",
+                total_teachers=existing_teacher_count + 1,
+                class_columns=class_columns,
+                initial_credentials={
+                    "username": initial_username,
+                    "password": initial_password,
+                },
+            ), 200, {"Cache-Control": "no-store, private"}
 
         except ValueError as e:
 
@@ -2251,7 +2303,7 @@ def export_timetable_pdf(teacher_id):
 
     teacher_paragraph = Paragraph(
 
-        f"<b>Teacher:</b> {teacher_name}",
+        f"<b>Teacher:</b> {html_escape(str(teacher_name))}",
 
         styles["Heading3"]
 
