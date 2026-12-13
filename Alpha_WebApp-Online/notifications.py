@@ -10,24 +10,99 @@ import hashlib
 import json
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from database import connect_db
 
 logger = logging.getLogger(__name__)
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
-_PUSH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="alpha-push")
-# Keep notification persistence/recipient lookups off the request thread.
-# The semaphore bounds both running and queued callbacks so a burst of
-# school changes cannot create an unbounded notification backlog.
-_NOTIFICATION_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="alpha-notify")
-_NOTIFICATION_QUEUE_LIMIT = 256
-_NOTIFICATION_QUEUE_SLOTS = threading.BoundedSemaphore(_NOTIFICATION_QUEUE_LIMIT)
+
+# Create push workers lazily in each Gunicorn worker process. Do not create
+# threads at module import time: Gunicorn may preload the app before fork().
+_PUSH_WORKER_COUNT = 2
+_MAX_PENDING_PUSH_JOBS = 128
+_MAX_PUSH_DEVICES_PER_USER = 5
+_EXPO_PUSH_TOKEN_RE = re.compile(
+    r"\A(?:Exponent|Expo)PushToken\[[A-Za-z0-9_-]{10,128}\]\Z"
+)
+_PUSH_EXECUTOR = None
+_PUSH_EXECUTOR_PID = None
+_PUSH_EXECUTOR_LOCK = threading.Lock()
+_PUSH_QUEUE_SEMAPHORE = threading.BoundedSemaphore(_MAX_PENDING_PUSH_JOBS)
+
+
+class PushDeviceLimitReached(RuntimeError):
+    """Raised when a user already has the maximum active push devices."""
+
+
+def is_valid_expo_push_token(value: object) -> bool:
+    """Accept the documented Expo token wrappers with a bounded opaque ID."""
+    return isinstance(value, str) and _EXPO_PUSH_TOKEN_RE.fullmatch(value) is not None
+
+
+def _reset_push_worker_state_after_fork() -> None:
+    """Discard inherited executor/locks; a child must create its own threads."""
+    global _PUSH_EXECUTOR, _PUSH_EXECUTOR_PID
+    global _PUSH_EXECUTOR_LOCK, _PUSH_QUEUE_SEMAPHORE
+    _PUSH_EXECUTOR = None
+    _PUSH_EXECUTOR_PID = None
+    _PUSH_EXECUTOR_LOCK = threading.Lock()
+    _PUSH_QUEUE_SEMAPHORE = threading.BoundedSemaphore(_MAX_PENDING_PUSH_JOBS)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_push_worker_state_after_fork)
+
+
+def _get_push_executor() -> ThreadPoolExecutor:
+    """Return a small executor owned by the current worker process."""
+    global _PUSH_EXECUTOR, _PUSH_EXECUTOR_PID
+    current_pid = os.getpid()
+    if _PUSH_EXECUTOR is not None and _PUSH_EXECUTOR_PID == current_pid:
+        return _PUSH_EXECUTOR
+
+    with _PUSH_EXECUTOR_LOCK:
+        if _PUSH_EXECUTOR is not None and _PUSH_EXECUTOR_PID == current_pid:
+            return _PUSH_EXECUTOR
+        _PUSH_EXECUTOR = ThreadPoolExecutor(
+            max_workers=_PUSH_WORKER_COUNT,
+            thread_name_prefix="alpha-push",
+        )
+        _PUSH_EXECUTOR_PID = current_pid
+        return _PUSH_EXECUTOR
+
+
+def _release_push_queue_slot(_future) -> None:
+    try:
+        _PUSH_QUEUE_SEMAPHORE.release()
+    except ValueError:
+        logger.error("Alpha push queue semaphore release exceeded its bound")
+
+
+def _queue_push_dispatch(user_id: int, title: str, body: str, payload: dict) -> bool:
+    """Queue a best-effort push without allowing an unbounded work backlog."""
+    if not _PUSH_QUEUE_SEMAPHORE.acquire(blocking=False):
+        logger.warning(
+            "Alpha push queue is full; in-app notification remains stored (user id %s)",
+            user_id,
+        )
+        return False
+
+    try:
+        future = _get_push_executor().submit(
+            _dispatch_push_safely, user_id, title, body, payload
+        )
+        future.add_done_callback(_release_push_queue_slot)
+        return True
+    except Exception:
+        _PUSH_QUEUE_SEMAPHORE.release()
+        raise
 
 
 def initialize_notifications() -> None:
@@ -79,10 +154,49 @@ def initialize_notifications() -> None:
 
 def register_push_device(user_id: int, session_token_hash: str, push_token: str,
                          platform: str = "android", device_name: str | None = None) -> None:
-    now = datetime.utcnow()
+    """Register at most one active Expo token per session and five per user.
+
+    The users-row locking read serializes registrations for the same account.
+    The transaction is rolled back in full if the user has reached the device cap.
+    """
+    if not is_valid_expo_push_token(push_token):
+        raise ValueError("Invalid Expo push token format.")
+    if platform not in ("android", "ios"):
+        raise ValueError("Invalid push platform.")
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    safe_device_name = (device_name or "").strip()[:120] or None
     conn = connect_db()
     cursor = conn.cursor()
     try:
+        cursor.execute("SELECT id FROM users WHERE id=%s FOR UPDATE", (user_id,))
+        if cursor.fetchone() is None:
+            raise ValueError("The authenticated user no longer exists.")
+
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM mobile_push_devices d
+            INNER JOIN mobile_api_sessions s
+                ON s.token_hash = d.session_token_hash
+            WHERE d.user_id=%s
+              AND d.session_token_hash<>%s
+              AND d.expo_push_token<>%s
+              AND s.revoked_at IS NULL
+              AND s.expires_at > UTC_TIMESTAMP()
+        """, (user_id, session_token_hash, push_token))
+        row = cursor.fetchone()
+        active_other_devices = int(row[0] or 0) if row else 0
+        if active_other_devices >= _MAX_PUSH_DEVICES_PER_USER:
+            raise PushDeviceLimitReached(
+                "This account already has the maximum number of registered devices."
+            )
+
+        # A login session owns only its latest token. If Expo rotates a token,
+        # remove the previous registration for this exact session.
+        cursor.execute(
+            "DELETE FROM mobile_push_devices WHERE session_token_hash=%s",
+            (session_token_hash,),
+        )
         cursor.execute("""
             INSERT INTO mobile_push_devices
                 (user_id, session_token_hash, expo_push_token, platform,
@@ -94,8 +208,8 @@ def register_push_device(user_id: int, session_token_hash: str, push_token: str,
                 platform=VALUES(platform),
                 device_name=VALUES(device_name),
                 updated_at=VALUES(updated_at)
-        """, (user_id, session_token_hash, push_token, platform[:20],
-              (device_name or None), now, now))
+        """, (user_id, session_token_hash, push_token, platform,
+              safe_device_name, now, now))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -121,20 +235,10 @@ def unregister_push_session(session_token_hash: str) -> None:
 
 
 def _active_push_tokens(user_id: int) -> list[str]:
-    """Only send to devices whose exact mobile login session is still active."""
+    """Read active devices only; orphan pruning runs in scheduled maintenance."""
     conn = connect_db()
     cursor = conn.cursor()
     try:
-        # Remove registrations that can no longer represent a valid login.
-        cursor.execute("""
-            DELETE d FROM mobile_push_devices d
-            LEFT JOIN mobile_api_sessions s
-              ON s.token_hash = d.session_token_hash
-            WHERE s.id IS NULL
-               OR s.revoked_at IS NOT NULL
-               OR s.expires_at <= UTC_TIMESTAMP()
-        """)
-        conn.commit()
         cursor.execute("""
             SELECT d.expo_push_token
             FROM mobile_push_devices d
@@ -146,8 +250,10 @@ def _active_push_tokens(user_id: int) -> list[str]:
         """, (user_id,))
         return [str(row[0]) for row in cursor.fetchall()]
     finally:
-        cursor.close()
-        conn.close()
+        try:
+            cursor.close()
+        finally:
+            conn.close()
 
 
 def _delete_invalid_push_tokens(tokens: list[str]) -> None:
@@ -163,8 +269,10 @@ def _delete_invalid_push_tokens(tokens: list[str]) -> None:
         conn.rollback()
         logger.exception("Could not remove invalid Expo push tokens")
     finally:
-        cursor.close()
-        conn.close()
+        try:
+            cursor.close()
+        finally:
+            conn.close()
 
 
 def _send_expo_push(user_id: int, title: str, body: str, data: dict) -> None:
@@ -236,7 +344,7 @@ def _notify_user(user_id: int, category: str, title: str, body: str,
     # failure can delay or drop a push, but cannot slow or undo the Alpha write.
     if created:
         try:
-            _PUSH_EXECUTOR.submit(_dispatch_push_safely, user_id, title, body, payload)
+            _queue_push_dispatch(user_id, title, body, payload)
         except Exception:
             logger.exception("Could not queue Expo push for Alpha user id %s", user_id)
     return created
@@ -302,64 +410,37 @@ def _format_date(value) -> str:
 
 
 def get_absence_notification_context(absence_id: int) -> dict | None:
-    """Capture an absence and its linked substitutions before deletion.
-
-    Use separate lookups instead of a subquery in a JOIN ON clause. TiDB Cloud
-    rejects that ON-clause pattern (error 1105), while these two queries retain
-    support for both legacy substitutions.absence_id links and the newer
-    substitution_absences relationship table.
-    """
+    """Capture the absence identity and substitution links before deletion."""
     conn = connect_db()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT id, teacher_id, date, day
-            FROM absences
-            WHERE id=%s
-            LIMIT 1
+            SELECT a.id, a.teacher_id, a.date, a.day,
+                   s.id, s.substitute_teacher_id, s.period,
+                   COALESCE(s.group_label, s.class_name)
+            FROM absences a
+            LEFT JOIN substitutions s
+              ON s.absence_id = a.id
+              OR s.id IN (
+                    SELECT sa.substitution_id
+                    FROM substitution_absences sa
+                    WHERE sa.absence_id = a.id
+              )
+            WHERE a.id=%s
         """, (absence_id,))
-        absence_row = cursor.fetchone()
-        if not absence_row:
+        rows = cursor.fetchall()
+        if not rows:
             return None
-
-        # UNION (rather than UNION ALL) avoids duplicate notifications when a
-        # legacy direct link and a relationship-table link both exist.
-        cursor.execute("""
-            SELECT
-                s.id AS substitution_id,
-                s.substitute_teacher_id,
-                s.period,
-                COALESCE(s.group_label, s.class_name) AS class_name
-            FROM substitutions s
-            WHERE s.absence_id=%s
-
-            UNION
-
-            SELECT
-                s.id AS substitution_id,
-                s.substitute_teacher_id,
-                s.period,
-                COALESCE(s.group_label, s.class_name) AS class_name
-            FROM substitution_absences sa
-            INNER JOIN substitutions s
-                ON s.id=sa.substitution_id
-            WHERE sa.absence_id=%s
-        """, (absence_id, absence_id))
-        substitution_rows = cursor.fetchall()
-
+        first = rows[0]
         return {
-            "absence_id": int(absence_row[0]),
-            "teacher_id": int(absence_row[1]),
-            "date": _format_date(absence_row[2]),
-            "day": str(absence_row[3] or ""),
+            "absence_id": int(first[0]),
+            "teacher_id": int(first[1]),
+            "date": _format_date(first[2]),
+            "day": str(first[3] or ""),
             "substitutions": [
-                {
-                    "id": int(row[0]),
-                    "teacher_id": int(row[1]) if row[1] is not None else None,
-                    "period": row[2],
-                    "class_name": str(row[3] or ""),
-                }
-                for row in substitution_rows
+                {"id": int(row[4]), "teacher_id": int(row[5]) if row[5] is not None else None,
+                 "period": row[6], "class_name": str(row[7] or "")}
+                for row in rows if row[4] is not None
             ],
         }
     finally:
@@ -772,45 +853,9 @@ def mark_all_notifications_read(user_id: int) -> int:
         conn.close()
 
 
-def _run_notification_callback(callback, args: tuple, kwargs: dict) -> None:
-    """Execute one optional notification callback outside the request thread."""
-    callback_name = getattr(callback, "__name__", callback.__class__.__name__)
+def safe_notification_call(callback, *args, **kwargs) -> None:
+    """Never let optional notification delivery break a committed Alpha action."""
     try:
         callback(*args, **kwargs)
     except Exception:
-        logger.exception("Post-commit Alpha notification hook failed (%s)", callback_name)
-    finally:
-        _NOTIFICATION_QUEUE_SLOTS.release()
-
-
-def safe_notification_call(callback, *args, **kwargs) -> None:
-    """Queue optional notifications without delaying a committed Alpha action.
-
-    The notification callback may perform recipient lookups and several
-    notification-table writes. Those operations must not run synchronously in
-    a web/mobile request after the underlying Alpha action has committed.
-    Running them in a small worker pool keeps notification database activity
-    isolated from the substitution workflow.
-
-    A bounded semaphore limits running plus queued callbacks. If the queue is
-    full or the executor is shutting down, the optional notification is
-    skipped and logged rather than blocking or failing the school operation.
-    """
-    callback_name = getattr(callback, "__name__", callback.__class__.__name__)
-    if not callable(callback):
-        logger.error("Skipping non-callable Alpha notification hook: %r", callback)
-        return
-
-    if not _NOTIFICATION_QUEUE_SLOTS.acquire(blocking=False):
-        logger.warning(
-            "Skipping optional Alpha notification hook (%s): notification queue is full (%s)",
-            callback_name,
-            _NOTIFICATION_QUEUE_LIMIT,
-        )
-        return
-
-    try:
-        _NOTIFICATION_EXECUTOR.submit(_run_notification_callback, callback, args, kwargs)
-    except Exception:
-        _NOTIFICATION_QUEUE_SLOTS.release()
-        logger.exception("Could not queue Alpha notification hook (%s)", callback_name)
+        logger.exception("Post-commit Alpha notification hook failed")
