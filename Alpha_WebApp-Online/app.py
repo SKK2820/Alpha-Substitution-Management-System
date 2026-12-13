@@ -3,7 +3,7 @@ import math
 import os
 import secrets
 import time
-from datetime import date
+from datetime import date, timedelta
 from mysql.connector import IntegrityError
 from datetime import datetime
 from flask import (Flask,render_template,request,send_file,redirect,url_for,flash,session,abort)
@@ -27,6 +27,8 @@ create_database()
 initialize_database()
 
 app = Flask(__name__)
+WEB_SESSION_DAYS = 7
+WEB_SESSION_SECONDS = WEB_SESSION_DAYS * 24 * 60 * 60
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # Reject oversized request bodies.
 if os.environ.get("RENDER", "").strip().lower() == "true":
     # Trust only the forwarded scheme from Render's proxy. Client IP bucketing
@@ -61,6 +63,9 @@ app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 # Render sets RENDER=true; only send the login cookie over HTTPS there
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("RENDER", "").strip().lower() == "true"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=WEB_SESSION_DAYS)
+# Keep the seven-day limit fixed from login instead of extending it on every request.
+app.config["SESSION_REFRESH_EACH_REQUEST"] = False
 
 
 # Additive mobile JSON API. The API authenticates bearer tokens itself;
@@ -129,6 +134,25 @@ def enforce_access_control():
     if user_id is None or session_version is None:
         session.clear()
         return redirect(url_for("login_page"))
+
+    # Absolute session age: active use does not extend the seven-day limit.
+    login_at = session.get("login_at")
+    if login_at is None:
+        # Preserve already-authenticated browser sessions during deployment;
+        # give them seven days from their first request on this version.
+        login_at = int(time.time())
+        session["login_at"] = login_at
+        session.permanent = True
+    try:
+        login_at = int(login_at)
+    except (TypeError, ValueError, OverflowError):
+        session.clear()
+        return redirect(url_for("login_page"))
+    if time.time() >= login_at + WEB_SESSION_SECONDS:
+        session.clear()
+        flash("Your session has expired. Please sign in again.", "warning")
+        return redirect(url_for("login_page"))
+
     try:
         from database import get_user_session_version
         current_version = get_user_session_version(user_id)
@@ -632,6 +656,8 @@ def login_page():
             except RateLimitStoreUnavailable:
                 app.logger.exception("Could not reset successful login rate-limit counters")
             session.clear()
+            session.permanent = True
+            session["login_at"] = int(time.time())
             session["user_id"] = user[0]
             session["username"] = user[1]
             session["role"] = user[2]
@@ -2989,3 +3015,4 @@ if __name__ == "__main__":
         port=int(os.environ.get("PORT", "5000")),
         debug=os.environ.get("FLASK_DEBUG") == "1",
     )
+    
